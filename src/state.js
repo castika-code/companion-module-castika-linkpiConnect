@@ -1,0 +1,470 @@
+// The single cache the whole module reads from. The poll loop writes it; the
+// variables and feedbacks read it; the actions read it for their choices. The encoder
+// pushes no events, so this is the only copy of its state.
+const { VIDEO_SOURCES, AUDIO_SOURCES, SINGLE_LAYOUT_NAMES } = require('./api.js')
+
+class State {
+	constructor() {
+		this.reachable = false
+
+		// Push
+		this.pushing = false
+		this.duration = 0 // ms since the push started, as last reported
+		this.durationAt = 0 // local time that report arrived, for the smooth clock
+		this.speed = [] // kb/s per platform, in saved order
+		this.platforms = [] // [{des, enable, path}]
+		this.autorun = false
+
+		// Mix
+		this.layouts = [] // [{id, name}]
+		this.curLayId = -1
+		this.curLayName = ''
+		this.srcV = [] // channel id per slot, "-1" for empty
+		this.srcA = [] // channel ids in the audio mix
+		this.layoutShapes = {} // layId -> [{x, y, w, h, index}], the encoder's slot geometry
+		this.volume = [] // [{L, R}] per channel id, 0-96
+		this.mixId = null // channel id of the mix (what is sent)
+		this.lastSound = {} // channel id -> last time its level moved while above the noise floor
+		this.volMoved = {} // channel id -> last time its reported level changed at all
+		this.inputOk = {} // channel id -> signal present, from enc.getInputState
+		this.snapHash = {} // channel id -> hash of its last preview snapshot
+		this.lastFrame = {} // channel id -> last time its snapshot changed
+
+		// Input / system
+		this.vi = [] // [{avalible, chnId, width, height, framerate, protocol, ...}] HDMI/SDI/VGA
+		this.viProto = {} // chnId -> 'hdmi'/'sdi'/'vga', from get_vi_state.protocol
+		this.channels = [] // [{id, name, type(vi/usb/net), enable, viIndex?, path?}] all input channels
+		this.outputs = []
+		this.outputsKnown = false // true once the encoder has answered get_output_confs
+		this.cpu = 0
+		this.mem = 0
+		this.sessionRefused = false // the encoder takes logins but drops the session
+		this.temp = 0
+		this.deviceIp = ''
+
+		// Shape markers, so the UI can re-define when counts change.
+		this.counts = { platforms: 0, layouts: 0, slots: 0, inputs: 0 }
+		this.inputsSig = '' // the set of input slugs, for re-publishing on change
+	}
+
+	applyPushState(d) {
+		this.pushing = !!d.pushing
+		this.duration = Number(d.duration) || 0
+		this.durationAt = Date.now()
+		this.speed = Array.isArray(d.speed) ? d.speed.map((n) => Number(n) || 0) : []
+	}
+
+	applyPushConf(d) {
+		this.platforms = Array.isArray(d.url) ? d.url : []
+		this.autorun = !!d.autorun
+		this.counts.platforms = this.platforms.length
+	}
+
+	applyLayouts(list) {
+		this.layouts = Array.isArray(list) ? list : []
+		this.counts.layouts = this.layouts.length
+	}
+
+	/** The encoder's slot geometry per layout id, from its defLays.json. */
+	applyLayoutShapes(list) {
+		this.layoutShapes = {}
+		for (const l of Array.isArray(list) ? list : []) {
+			const slots = (l.layouts || []).map((s) => s.pos).filter(Boolean)
+			if (slots.length) this.layoutShapes[Number(l.layId)] = slots
+		}
+	}
+
+	/** Audio levels, [{L, R}] indexed by channel id. True when anything changed. */
+	applyVolume(list) {
+		const next = Array.isArray(list) ? list.map((v) => ({ L: Number(v?.L) || 0, R: Number(v?.R) || 0 })) : []
+		const prev = this.volume || []
+		const changed = JSON.stringify(next) !== JSON.stringify(prev)
+		this.volume = next
+		const now = Date.now()
+		next.forEach((v, ch) => {
+			// When a stream dies the encoder keeps reporting its last level, unchanged.
+			// Real sound always moves, so only a level that moved counts as sound.
+			const p = prev[ch]
+			const moved = !p || p.L !== v.L || p.R !== v.R
+			if (moved) this.volMoved[ch] = now
+			if (moved && (v.L >= State.ALIVE_FROM || v.R >= State.ALIVE_FROM)) this.lastSound[ch] = now
+		})
+		return changed
+	}
+
+	/** The encoder has reported the same non-zero level for a while: a dead stream's last reading. */
+	isFrozen(ch) {
+		const v = this.volume[ch]
+		if (!v || (!v.L && !v.R)) return false
+		return Date.now() - (this.volMoved[ch] || 0) > State.FROZEN_MS
+	}
+
+	/** Signal flags from the web page's enc.getInputState (HDMI/SDI and USB camera). */
+	applyInputState(list) {
+		this.inputOk = {}
+		for (const i of Array.isArray(list) ? list : []) if (i && i.chnId != null) this.inputOk[i.chnId] = !!i.avalible
+	}
+
+	/**
+	 * Whether an input is bringing a picture in. HDMI/SDI and the USB camera say so
+	 * themselves. A network input does not, so it counts as live when it is
+	 * enabled and its sound moved within the last few seconds (a silent stream
+	 * therefore reads as no signal). A colour key or an image is there whenever it
+	 * is enabled.
+	 */
+	hasSignal(id) {
+		const ch = this.channelById(id)
+		if (!ch || !ch.enable) return false
+		if (ch.type === 'vi') return this.inputOk[ch.id] ?? !!(this.viByChn(ch.id) || {}).avalible
+		if (ch.type === 'usb') return !!this.inputOk[ch.id]
+		if (ch.type === 'net') {
+			const now = Date.now()
+			return now - (this.lastFrame[ch.id] || 0) < State.SIGNAL_HOLD_MS || now - (this.lastSound[ch.id] || 0) < State.SIGNAL_HOLD_MS
+		}
+		return true
+	}
+
+	/**
+	 * A fresh preview snapshot of an input (its hash). Without a signal the encoder
+	 * keeps drawing the same "NO SIGNAL" frame, so a snapshot that changes means
+	 * pictures are arriving. The first one seen only sets the baseline.
+	 */
+	applySnap(id, hash) {
+		const prev = this.snapHash[id]
+		this.snapHash[id] = hash
+		if (prev !== undefined && prev !== hash) this.lastFrame[id] = Date.now()
+	}
+
+	/** Whether a channel can carry sound (a colour key or a still image cannot). */
+	static hasAudio(c) {
+		return !['colorkey', 'image'].includes(String(c.type || '').toLowerCase())
+	}
+
+	/**
+	 * Whether a layout id is the encoder's single, full-screen picture: true, false,
+	 * or null while it cannot be told yet (the layout list not read yet).
+	 */
+	isSingleLayout(id) {
+		const shape = this.layoutShapes[Number(id)]
+		if (shape) return shape.length === 1
+		const l = this.layouts.find((x) => Number(x.id) === Number(id))
+		const name = l ? l.name : Number(id) === this.curLayId ? this.curLayName : ''
+		if (!name) return null
+		return SINGLE_LAYOUT_NAMES.includes(name) || /single|单/i.test(name)
+	}
+
+	applyLayout(d) {
+		this.srcV = Array.isArray(d.srcV) ? d.srcV.map(String) : []
+		this.srcA = Array.isArray(d.srcA) ? d.srcA.map(String) : []
+		this.curLayId = Number(d.curLayId)
+		this.curLayName = d.curLayName || ''
+		this.counts.slots = this.srcV.length
+	}
+
+	applyVi(list) {
+		this.vi = Array.isArray(list) ? list : []
+		// Cache each video input's physical interface (HDMI/SDI/VGA) by channel id.
+		// get_enc_confs reports every such input only as type "vi"; get_vi_state's
+		// "protocol" is the one place the encoder names the actual interface, and it is
+		// present even with no signal. The cache lets applyChannels pick hdmi_/sdi_/
+		// vga_ prefixes correctly on any ENC model, not just HDMI encoders.
+		for (const v of this.vi) {
+			if (v && v.chnId != null && v.protocol) this.viProto[v.chnId] = String(v.protocol).toLowerCase()
+		}
+	}
+
+	/**
+	 * The HDMI/SDI (vi) state for a channel, matched by its chnId rather than by
+	 * array position, so encoders with several HDMI inputs (ENC2/4/5/9) map correctly.
+	 */
+	viByChn(id) {
+		return this.vi.find((v) => v && v.chnId === id)
+	}
+
+	/**
+	 * The stable id prefix for a channel. The documented types are vi/usb/net/mix;
+	 * newer firmware adds overlay types (colorKey/image); any unknown type still gets
+	 * a prefix slugified from its own name, so a future ENC model keeps working. A
+	 * "vi" channel resolves to its real interface (hdmi/sdi/vga) via get_vi_state,
+	 * falling back to a keyword in the channel name, then hdmi.
+	 */
+	channelPrefix(c) {
+		if (c.type === 'vi') {
+			const proto = this.viProto[c.id]
+			if (proto && /^(hdmi|sdi|vga|cvbs|dp)/.test(proto)) return proto.replace(/[^a-z0-9]+/g, '')
+			const m = String(c.name || '').toLowerCase().match(/hdmi|sdi|vga|cvbs|dp/)
+			if (m) return m[0]
+			return 'hdmi'
+		}
+		return State.TYPE_PREFIX[c.type] || String(c.type || 'input').toLowerCase().replace(/[^a-z0-9]+/g, '') || 'input'
+	}
+
+	applyChannels(list) {
+		// Keep every channel (including the disabled ones — the encoder keeps a disabled
+		// channel in the list, so its slot never collapses) except the mix, sorted by
+		// the encoder's own channel id. That id is a permanent slot (the list has gaps, e.g.
+		// no id 6), so numbering by it is stable: clearing or disabling one input never
+		// renumbers the others.
+		const chans = (Array.isArray(list) ? list.filter((c) => c.type !== 'mix') : []).sort((a, b) => a.id - b.id)
+		// The mix is the picture and sound that are sent; its id indexes its level.
+		const mix = Array.isArray(list) ? list.find((c) => c.type === 'mix') : null
+		this.mixId = mix ? Number(mix.id) : null
+		this.mixEnabled = mix ? !!mix.enable : null
+		// A stable, human id per input: a type prefix plus a per-type ordinal taken in
+		// channel-id order. The first HDMI is always hdmi_in_1, the second net is always
+		// net_2, and so on — so a button bound to $(...:net_2_signal) keeps pointing at
+		// the same physical input even when another input is added, removed or disabled.
+		const counters = {}
+		this.channels = chans.map((c) => {
+			const prefix = this.channelPrefix(c)
+			counters[prefix] = (counters[prefix] || 0) + 1
+			// A video port (HDMI, SDI...) says "in" in its slug, as the outputs say "out":
+			// hdmi_in_1 against hdmi_out_1. USB and network inputs have no output twin.
+			const n = counters[prefix]
+			const key = c.type === 'vi' ? `${prefix}_in` : prefix
+			const entry = { id: c.id, name: c.name, type: c.type, enable: !!c.enable, kind: prefix, key, n, slug: `${key}_${n}` }
+			// Codecs tell whether a channel is actually encoding; a push of a channel
+			// whose video or audio codec is "close" carries nothing (the encoder rejects a
+			// silent RTMP push), so the feedbacks read these to warn on the button.
+			entry.vcodec = (c.encv && c.encv.codec) || 'close'
+			entry.acodec = (c.enca && c.enca.codec) || 'close'
+			if (c.type === 'vi') entry.viIndex = true // marks an HDMI/SDI channel (state read by chnId)
+			if (c.net && c.net.path) entry.path = c.net.path
+			return entry
+		})
+		// A video input port is always named from its kind and place, whatever name the
+		// encoder gives it ("HDMI", "HDMI2", "SDI-1", one typed by hand, or none): "HDMI In",
+		// numbered when the encoder has more than one of the kind (HDMI In 1, HDMI In 2,
+		// SDI In 1). So it is never mistaken for an output (HDMI Out) and reads the same
+		// on every model. The encoder's own name stays in boxName. A USB or network input
+		// has no output twin and keeps the encoder's name (USBCam, Net1), or its kind and
+		// number if the encoder gives none.
+		const ofKind = {}
+		for (const c of this.channels) if (c.viIndex) ofKind[c.kind] = (ofKind[c.kind] || 0) + 1
+		for (const c of this.channels) {
+			c.boxName = c.name
+			const kind = c.kind.toUpperCase()
+			if (c.viIndex) c.name = ofKind[c.kind] > 1 ? `${kind} In ${c.n}` : `${kind} In`
+			else if (!String(c.name || '').trim()) c.name = `${kind} ${c.n}`
+		}
+		this.counts.inputs = this.channels.length
+		// So the UI re-publishes when the set of input slugs changes, not only its size.
+		this.inputsSig = this.channels.map((c) => c.slug).join(',')
+	}
+
+	/**
+	 * The encoder's video outputs from get_output_confs: { output: {...}, output2: {...} }.
+	 * Kept in key order with a label from the port type (HDMI / VGA), numbered only
+	 * when an encoder has two of the same kind (ENC4 has two HDMI outputs).
+	 */
+	applyOutputs(d) {
+		if (!d || typeof d !== 'object') return
+		const keys = Object.keys(d)
+			.filter((k) => /^output\d*$/.test(k) && d[k] && typeof d[k] === 'object')
+			.sort((a, b) => (Number(a.slice(6)) || 1) - (Number(b.slice(6)) || 1))
+		// The encoder returns only output and output2, both from the Mix channel (LinkPi's
+		// link/api/output.php). "type" is the port: hdmi or vga — or dvi, which is the
+		// HDMI port switched to DVI mode in the LinkPi's output settings. It is counted
+		// as HDMI, so that switch never renames the output or its variables.
+		this.outputsKnown = true
+		const list = keys.map((key) => {
+			const o = d[key]
+			const mode = String(o.type || (key === 'output' ? 'hdmi' : 'vga')).toLowerCase()
+			return {
+				key,
+				mode,
+				type: mode === 'dvi' ? 'hdmi' : mode,
+				enable: !!o.enable,
+				src: o.src == null ? null : String(o.src),
+				resolution: String(o.output || ''),
+				lowLatency: !!o.lowLatency,
+				raw: o,
+			}
+		})
+		const kinds = {}
+		for (const o of list) kinds[o.type] = (kinds[o.type] || 0) + 1
+		const seen = {}
+		for (const o of list) {
+			seen[o.type] = (seen[o.type] || 0) + 1
+			const name = o.type.toUpperCase()
+			o.label = kinds[o.type] > 1 ? `${name} Out ${seen[o.type]}` : `${name} Out`
+			// Variable key, always numbered so it reads the same on every model: hdmi_out_1.
+			o.slug = `${o.type}_out_${seen[o.type]}`
+		}
+		this.outputs = list
+	}
+
+	/** The outputs a picture can be routed to; before the first read, the one HDMI output. */
+	outputChoices() {
+		// Before the first read, the one HDMI output every ENC with an output has.
+		// After it, exactly what the encoder reports — none on a model without an output.
+		if (!this.outputsKnown) return [{ id: 'output', label: 'HDMI Out' }]
+		return this.outputs.map((o) => ({ id: o.key, label: o.label }))
+	}
+
+	/** What a video output can show: the Mix first, then every input. */
+	outputSources() {
+		const mix = this.mixId != null ? [{ id: String(this.mixId), label: 'Mix' }] : []
+		return [...mix, ...this.videoSources()]
+	}
+
+	outputByKey(key) {
+		return this.outputs.find((o) => o.key === key) || null
+	}
+
+	applySys(d) {
+		if (!d) return
+		this.cpu = Number(d.cpu ?? d.cpu_usage ?? 0)
+		this.mem = Number(d.mem ?? d.memory ?? 0)
+		this.temp = Number(d.temp ?? d.temperature ?? 0)
+	}
+
+	/** A source's name for display: the Mix (kept out of channels) or the input's own name. */
+	sourceName(id) {
+		if (this.mixId != null && String(id) === String(this.mixId)) return 'Mix'
+		return this.channelById(id)?.name
+	}
+
+	/** The input channel a push source id points at, or undefined for "close". */
+	channelById(id) {
+		if (id === 'close' || id == null) return undefined
+		return this.channels.find((c) => String(c.id) === String(id))
+	}
+
+	/**
+	 * How many inputs of each kind the encoder reports, from its own channel list:
+	 * { hdmi: 2, sdi: 1, usb: 1, net: 4, ... }. HDMI and SDI are told apart by
+	 * get_vi_state, so this holds for any ENC model.
+	 */
+	inputCounts() {
+		const counts = {}
+		for (const c of this.channels) counts[c.kind] = (counts[c.kind] || 0) + 1
+		return counts
+	}
+
+	/** Per kind, the key its variables use: hdmi_in for a video port, net for a network input. */
+	inputKeys() {
+		const keys = {}
+		for (const c of this.channels) keys[c.kind] = c.key
+		return keys
+	}
+
+	/** inputCounts() as one line, e.g. "2 HDMI · 1 SDI · 4 NET". */
+	inputSummary() {
+		return Object.entries(this.inputCounts())
+			.map(([k, n]) => `${n} ${k.toUpperCase()}`)
+			.join(' · ')
+	}
+
+	/**
+	 * The video sources the mix can show: the encoder's own channels, by id and name.
+	 * Read from the encoder rather than a fixed list, so a model with two HDMI inputs
+	 * offers both under the names the encoder gives them. Before the first poll it
+	 * falls back to the ENC1 list.
+	 */
+	videoSources() {
+		if (!this.channels.length) return VIDEO_SOURCES.filter((s) => s.id !== '-1')
+		return this.channels.map((c) => ({ id: String(c.id), label: c.name }))
+	}
+
+	/**
+	 * Audio sources for the mix: the encoder's line and USB-mic inputs, then every
+	 * channel that can carry sound (not a colour key or a still image).
+	 */
+	audioSources() {
+		const boxInputs = AUDIO_SOURCES.filter((s) => !/^\d+$/.test(s.id))
+		if (!this.channels.length) return [...boxInputs, ...AUDIO_SOURCES.filter((s) => /^\d+$/.test(s.id) && !/colorkey|image|file/i.test(s.label))]
+		return [...boxInputs, ...this.channels.filter((c) => State.hasAudio(c)).map((c) => ({ id: String(c.id), label: c.name }))]
+	}
+
+	/** The level meters on offer: the mix that is sent, then each channel with sound. */
+	meterSources() {
+		// Before the LinkPi is read, offer the usual ids so saved meter buttons stay valid.
+		if (!this.channels.length) return [{ id: 'mix', label: 'MIX OUT' }, ...AUDIO_SOURCES.filter((s) => /^\d+$/.test(s.id) && !/colorkey|image|file/i.test(s.label))]
+		const out = []
+		if (this.mixId != null) out.push({ id: 'mix', label: 'MIX OUT' })
+		for (const c of this.channels) if (State.hasAudio(c)) out.push({ id: String(c.id), label: c.name })
+		return out
+	}
+
+	/**
+	 * The channel ids on screen in the mix: the current layout's slots, ignoring
+	 * any extra entries past its slot count and the empty ones.
+	 */
+	visibleSources() {
+		const n = (this.layoutShapes[this.curLayId] || []).length || this.srcV.length
+		// A switched-off input left in a slot draws nothing there, so it is not seen.
+		return this.srcV.slice(0, n).filter((s) => s !== '-1' && this.channelById(s)?.enable !== false)
+	}
+
+	/** A short name for a source, to fit inside a small layout slot. */
+	shortSourceName(id) {
+		const s = String(id)
+		if (s === '-1') return ''
+		const name = this.mixSourceLabel(s).toUpperCase()
+		const known = { USBCAM: 'USB', COLORKEY: 'KEY', IMAGE: 'IMG', FILE: 'FILE' }
+		return known[name] || name.replace(/[^A-Z0-9-]/g, '')
+	}
+
+	/** A mix source id (video slot or audio entry) as a readable name. */
+	mixSourceLabel(id) {
+		const s = String(id)
+		if (s === '-1') return 'none'
+		const encoder = AUDIO_SOURCES.find((a) => a.id === s && !/^\d+$/.test(a.id))
+		if (encoder) return encoder.label
+		const ch = this.channelById(s)
+		return ch ? ch.name : s
+	}
+
+	/** A push source id as a readable name (the channel's, or the word "close"). */
+	sourceLabel(id) {
+		if (id === 'close' || id == null) return 'close'
+		const ch = this.channelById(id)
+		return ch ? ch.name : String(id)
+	}
+
+	/**
+	 * Whether a platform would carry audio: its audio source must be set and the
+	 * channel it names must actually be encoding audio. A push with no audio is
+	 * refused by the encoder, so a false here is the warning the start button shows.
+	 */
+	platformHasAudio(p) {
+		if (!p || p.srcA === 'close' || p.srcA == null) return false
+		const ch = this.channelById(p.srcA)
+		return !!ch && ch.acodec && ch.acodec !== 'close'
+	}
+
+	/** Whether a platform would carry video (its video source is encoding). */
+	platformHasVideo(p) {
+		if (!p || p.srcV === 'close' || p.srcV == null) return false
+		const ch = this.channelById(p.srcV)
+		return !!ch && ch.vcodec && ch.vcodec !== 'close'
+	}
+
+	/** Milliseconds live, counted locally so the clock ticks between polls. */
+	elapsedMs() {
+		if (!this.pushing) return 0
+		return this.duration + (Date.now() - this.durationAt)
+	}
+
+	countsSignature() {
+		const c = this.counts
+		// inputsSig is included so renaming the set of input slugs (e.g. a different encoder
+		// model with two HDMI) re-publishes the variable and feedback definitions.
+		return `${c.platforms}/${c.layouts}/${c.slots}/${c.inputs}/${this.inputsSig || ''}/${this.mixId}/${Object.keys(this.layoutShapes).join(',')}/${this.outputsKnown ? this.outputs.map((o) => o.label).join(',') : '?'}`
+	}
+}
+
+// Encoder channel type -> the stable variable/id prefix shown to the operator, for the
+// non-"vi" types. "vi" is resolved per channel in channelPrefix() because one vi type
+// covers HDMI/SDI/VGA and only get_vi_state names the actual interface. Unknown types
+// (a future ENC model) fall through to a slug of the type name.
+State.TYPE_PREFIX = { usb: 'usb', net: 'net', colorKey: 'colorkey', image: 'image' }
+// Audio level (encoder 0-96 scale) above which a channel counts as carrying sound,
+// and how long after its last sound a network input still counts as live.
+State.ALIVE_FROM = 12
+State.SIGNAL_HOLD_MS = 5000
+// A level that has not changed at all for this long is a frozen last reading.
+State.FROZEN_MS = 3000
+
+module.exports = { State }

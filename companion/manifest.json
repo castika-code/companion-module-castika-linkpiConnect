@@ -1,0 +1,40 @@
+{
+	"$schema": "../node_modules/@companion-module/base/assets/manifest.schema.json",
+	"id": "castika-linkpiconnect",
+	"type": "connection",
+	"name": "Castika LinkpiConnect",
+	"shortname": "Castika_LinkpiConnect",
+	"description": "Third-party control for LinkPi ENC encoders: start and stop the multi-platform push, switch the mix live, and see on the buttons whether the stream is going out.",
+	"version": "0.1.79",
+	"license": "MIT",
+	"repository": "git+https://github.com/castika-code/companion-module-castika-linkpiconnect.git",
+	"bugs": "https://github.com/castika-code/companion-module-castika-linkpiconnect/issues",
+	"maintainers": [
+		{
+			"name": "Castika",
+			"github": "castika-code",
+			"email": "castika@castika.com"
+		}
+	],
+	"legacyIds": [],
+	"runtime": {
+		"type": "node22",
+		"api": "nodejs-ipc",
+		"apiVersion": "2.1.3",
+		"entrypoint": "../src/entry.mjs"
+	},
+	"manufacturer": "LinkPi",
+	"products": [
+		"ENC series"
+	],
+	"keywords": [
+		"linkpi",
+		"encoder",
+		"rtmp",
+		"srt",
+		"stream",
+		"push",
+		"switcher",
+		"broadcast"
+	]
+}
