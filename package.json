@@ -1,27 +1,52 @@
 {
-	"name": "castika-linkpiconnect",
-	"version": "0.1.79",
-	"main": "src/entry.mjs",
-	"scripts": {
-		"format": "prettier -w .",
-		"package": "companion-module-build"
-	},
-	"license": "MIT",
-	"repository": {
-		"type": "git",
-		"url": "git+https://github.com/castika-code/companion-module-castika-linkpiconnect.git"
-	},
-	"engines": {
-		"node": "^22.20",
-		"yarn": "^4"
-	},
-	"dependencies": {
-		"@companion-module/base": "~2.1.3"
-	},
-	"devDependencies": {
-		"@companion-module/tools": "^3.1.0",
-		"prettier": "^3.8.3"
-	},
-	"prettier": "@companion-module/tools/.prettierrc.json",
-	"packageManager": "yarn@4.17.0"
+  "name": "castika-linkpiconnect",
+  "version": "0.1.80",
+  "description": "Bitfocus Companion module for LinkPi ENC encoders (LinkPi Connect): push targets, mix, layouts, HDMI output and audio from a Stream Deck",
+  "keywords": [
+    "companion-module",
+    "bitfocus-companion",
+    "linkpi",
+    "linkpi connect",
+    "linkpiconnect",
+    "linkpi enc",
+    "enc1",
+    "enc2",
+    "enc5",
+    "enc9",
+    "encoder",
+    "stream deck",
+    "streamdeck",
+    "rtmp",
+    "srt",
+    "multistream",
+    "youtube",
+    "live streaming",
+    "push",
+    "switcher",
+    "mix",
+    "broadcast"
+  ],
+  "main": "src/entry.mjs",
+  "scripts": {
+    "format": "prettier -w .",
+    "package": "companion-module-build"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/castika-code/companion-module-castika-linkpiConnect.git"
+  },
+  "engines": {
+    "node": "^22.20",
+    "yarn": "^4"
+  },
+  "dependencies": {
+    "@companion-module/base": "~2.1.3"
+  },
+  "devDependencies": {
+    "@companion-module/tools": "^3.1.0",
+    "prettier": "^3.8.3"
+  },
+  "prettier": "@companion-module/tools/.prettierrc.json",
+  "packageManager": "yarn@4.17.0"
 }
