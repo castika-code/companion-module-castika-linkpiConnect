@@ -13,6 +13,7 @@ class Prepared {
 
 	/** { layId, srcV } or null when no multi-picture layout has been seen yet. */
 	get() {
+		if (this.self.encoderKnown === false) return null // may be another encoder's
 		try {
 			const p = JSON.parse(this.self.config?.prepared_layout || 'null')
 			if (!p || !Number.isInteger(p.layId) || !Array.isArray(p.srcV)) return null
@@ -25,6 +26,7 @@ class Prepared {
 
 	/** After a poll: remember the encoder's layout if it is a multi-picture one. */
 	observe() {
+		if (this.self.encoderKnown === false) return
 		const s = this.self.state
 		// Only a layout known to be multi-picture; unknown (lists not read yet) waits.
 		if (!(s.curLayId >= 0) || s.isSingleLayout(s.curLayId) !== false) return

@@ -79,8 +79,14 @@ class Meter {
 		this.timer = null
 	}
 
+	/** The meter feedback is gone (Mix controls off): no unsubscribe will come. */
+	stopAll() {
+		this.users.clear()
+		this.stop()
+	}
+
 	async tick() {
-		if (this.busy) return // a slow answer is never stacked
+		if (this.busy || this.self.lph.held?.()) return // a slow answer is never stacked; nothing during a login hold
 		this.busy = true
 		try {
 			const list = await this.self.lph.rpc('enc.getVolume')

@@ -44,14 +44,14 @@ function getFeedbacks(self) {
 		type: 'advanced',
 		name: 'Push: PUSH ALL / STOP ALL button (label and color)',
 		description:
-			'Green PUSH ALL: ready, a press sends every target in use. Greyed out: no target is in use. STOP ALL with a slow red blink: on air, a press ends every broadcast. A fast orange flash: on air but no data.',
+			'Green PUSH ALL: ready, a press sends every target in use. Greyed out: no target is in use, or the LinkPi has not said yet what is on air. STOP ALL with a slow red blink: on air, a press ends every broadcast. A fast orange flash: on air but no data.',
 		affectedProperties: ['text', 'color', 'bgcolor'],
 		options: [],
 		callback: () => {
 			if (state.pushing) {
 				return { bgcolor: self.blink.color(undefined, state.speed.reduce((a, b) => a + b, 0)), color: WHITE, text: 'STOP\\nALL' }
 			}
-			const ready = state.platforms.some((p, i) => self.targetInUse(i))
+			const ready = state.pushKnown() && state.platforms.some((p, i) => self.targetInUse(i))
 			return ready ? { bgcolor: GREEN, color: WHITE, text: 'PUSH\\nALL' } : { bgcolor: BLACK, color: GREY, text: 'PUSH\\nALL' }
 		},
 	}
@@ -59,7 +59,7 @@ function getFeedbacks(self) {
 		type: 'advanced',
 		name: 'Push: Target button (PUSH/STOP label and color)',
 		description:
-			'Greyed out: not in use in the connection settings (never sent). Green PUSH: in use, ready. STOP with a slow red blink: on air. STOP with a fast orange flash: on air but no data (stalled).',
+			'Greyed out: not in use in the connection settings (never sent). Grey PUSH: the LinkPi has not said yet what is on air. Green PUSH: in use, ready. STOP with a slow red blink: on air. STOP with a fast orange flash: on air but no data (stalled).',
 		affectedProperties: ['text', 'color', 'bgcolor'],
 		options: [{ type: 'dropdown', id: 'platform', label: 'Target', choices: platformChoices(self), default: 0 }],
 		callback: (f) => {
@@ -68,8 +68,10 @@ function getFeedbacks(self) {
 			const name = self.targetLabel(i)
 			// Out of use in the form (or no URL): locked, greyed out, never sent.
 			if (!self.targetInUse(i)) return { bgcolor: BLACK, color: GREY, text: name }
+			const onAir = p.enable && state.pushing
+			if (!onAir && !state.pushKnown()) return { bgcolor: BLACK, color: GREY, text: `PUSH\\n${name}` }
 			// In use and not on air: ready to go.
-			if (!p.enable || !state.pushing) return { bgcolor: GREEN, color: WHITE, text: `PUSH\\n${name}` }
+			if (!onAir) return { bgcolor: GREEN, color: WHITE, text: `PUSH\\n${name}` }
 			const kbps = state.speed[i] || 0
 			return { bgcolor: self.blink.color(i, kbps), color: WHITE, text: `STOP\\n${name}\\n${kbps} kb/s` }
 		},
@@ -216,7 +218,7 @@ function getFeedbacks(self) {
 		name: 'System: LinkPi needs a reboot',
 		description: 'True when the LinkPi drops login sessions, or its memory is at or over the limit. Once full it took logins but answered nothing until rebooted.',
 		defaultStyle: { bgcolor: ORANGE, color: WHITE },
-		options: [{ type: 'number', id: 'threshold', label: 'Memory at or over (%)', default: 90, min: 50, max: 100 }],
+		options: [{ type: 'number', id: 'threshold', label: 'Memory at or over (%)', default: 75, min: 50, max: 100 }],
 		callback: (f) => state.sessionRefused || state.mem >= Number(f.options.threshold),
 	}
 	// For the System button: LINKPI / HANG while it drops sessions, LINKPI / MEM n%
@@ -226,7 +228,7 @@ function getFeedbacks(self) {
 		name: 'System: LinkPi hang / memory warning (text and color)',
 		description: 'LINKPI / HANG while the LinkPi takes logins but answers nothing; LINKPI / MEM n% once its memory is at or over the limit. Either way it wants a reboot.',
 		affectedProperties: ['text', 'bgcolor', 'color'],
-		options: [{ type: 'number', id: 'threshold', label: 'Memory at or over (%)', default: 90, min: 50, max: 100 }],
+		options: [{ type: 'number', id: 'threshold', label: 'Memory at or over (%)', default: 75, min: 50, max: 100 }],
 		callback: (f) => {
 			if (state.sessionRefused) return { text: 'LINKPI\nHANG', bgcolor: ORANGE, color: WHITE }
 			if (state.mem >= Number(f.options.threshold)) return { text: `LINKPI\nMEM ${state.mem}%`, bgcolor: ORANGE, color: WHITE }
@@ -301,7 +303,7 @@ function getFeedbacks(self) {
 			type: 'advanced',
 			name: 'Mix: Cut button (red on screen / green signal / grey none)',
 			description:
-				'Red: the source is in the picture that is sent. Green: it has a signal, ready to cut to. Black with grey text: no signal. A network input counts as having a signal while its sound moves.',
+				'Red: the source is in the picture that is sent. Green: it has a signal, ready to cut to. Black with grey text: no signal. A network input counts as having a signal while its picture changes or its sound moves.',
 			affectedProperties: ['bgcolor', 'color'],
 			options: [{ type: 'dropdown', id: 'source', label: 'Source', choices: state.videoSources(), default: state.videoSources()[0]?.id ?? '0' }],
 			callback: (f) => {

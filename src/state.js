@@ -40,14 +40,35 @@ class State {
 		this.mem = 0
 		this.sessionRefused = false // the encoder takes logins but drops the session
 		this.temp = 0
-		this.deviceIp = ''
+		this.deviceIp = '' // the address the module talks to, set from the form
 
 		// Shape markers, so the UI can re-define when counts change.
-		this.counts = { platforms: 0, layouts: 0, slots: 0, inputs: 0 }
-		this.inputsSig = '' // the set of input slugs, for re-publishing on change
+		this.counts = { platforms: 0, layouts: 0, slots: 4, inputs: 0 } // slots 1-4 always exist, as empty ones
+		this.inputsSig = '' // the input slugs and names, for re-publishing on change
+		this.pushRead = false // the push state has been read since the LinkPi last answered
+		this.confRead = false // and so has the Push list
+		this.layoutReads = 0 // layouts read so far, to tell a fresh read from our own write
+	}
+
+	/** Forget everything read: another encoder. The object stays, as others hold it. */
+	reset() {
+		for (const k of Object.keys(this)) delete this[k]
+		Object.assign(this, new State())
+	}
+
+	/** Whether it is known what is on air: until then no button says "ready". */
+	pushKnown() {
+		return !!this.reachable && this.pushRead && this.confRead
+	}
+
+	/** The link was lost: what was on air then says nothing about now. */
+	forgetPush() {
+		this.pushRead = false
+		this.confRead = false
 	}
 
 	applyPushState(d) {
+		this.pushRead = true
 		this.pushing = !!d.pushing
 		this.duration = Number(d.duration) || 0
 		this.durationAt = Date.now()
@@ -55,13 +76,14 @@ class State {
 	}
 
 	applyPushConf(d) {
-		this.platforms = Array.isArray(d.url) ? d.url : []
-		this.autorun = !!d.autorun
+		this.confRead = Array.isArray(d?.url)
+		this.platforms = this.confRead ? d.url.map((t) => t || {}) : []
+		this.autorun = !!d?.autorun
 		this.counts.platforms = this.platforms.length
 	}
 
 	applyLayouts(list) {
-		this.layouts = Array.isArray(list) ? list : []
+		this.layouts = Array.isArray(list) ? list.filter(Boolean) : []
 		this.counts.layouts = this.layouts.length
 	}
 
@@ -69,7 +91,7 @@ class State {
 	applyLayoutShapes(list) {
 		this.layoutShapes = {}
 		for (const l of Array.isArray(list) ? list : []) {
-			const slots = (l.layouts || []).map((s) => s.pos).filter(Boolean)
+			const slots = (Array.isArray(l?.layouts) ? l.layouts : []).map((s) => s?.pos).filter(Boolean)
 			if (slots.length) this.layoutShapes[Number(l.layId)] = slots
 		}
 	}
@@ -154,11 +176,21 @@ class State {
 	}
 
 	applyLayout(d) {
-		this.srcV = Array.isArray(d.srcV) ? d.srcV.map(String) : []
+		this.layoutReads += 1
+		this.srcV = Array.isArray(d.srcV) ? d.srcV.map((id) => (id == null || id === '' ? '-1' : String(id))) : []
 		this.srcA = Array.isArray(d.srcA) ? d.srcA.map(String) : []
-		this.curLayId = Number(d.curLayId)
+		const id = Number(d.curLayId ?? -1)
+		this.curLayId = Number.isFinite(id) ? id : -1
 		this.curLayName = d.curLayName || ''
-		this.counts.slots = this.srcV.length
+		this.counts.slots = Math.max(this.counts.slots || 0, this.srcV.length, 4)
+	}
+
+	/** What the mix shows is not known (any more): no layout name, every slot empty. */
+	forgetLayout() {
+		this.srcV = []
+		this.srcA = []
+		this.curLayId = -1
+		this.curLayName = ''
 	}
 
 	applyVi(list) {
@@ -171,6 +203,20 @@ class State {
 		for (const v of this.vi) {
 			if (v && v.chnId != null && v.protocol) this.viProto[v.chnId] = String(v.protocol).toLowerCase()
 		}
+		// Firmware without chnId: the entries follow the HDMI/SDI channels in id order.
+		if (this.rawChannels && this.vi.length && !this.vi.some((v) => v && v.chnId != null)) {
+			const ports = this.rawChannels.filter((c) => c && c.type === 'vi').sort((a, b) => a.id - b.id)
+			this.vi.forEach((v, i) => {
+				if (v && v.protocol && ports[i]) this.viProto[ports[i].id] = String(v.protocol).toLowerCase()
+			})
+		}
+		// The channel list was read first (the reads run side by side): name its HDMI/SDI
+		// inputs again now that their interfaces are known, so the ids settle at once.
+		const proto = JSON.stringify(this.viProto)
+		if (this.rawChannels && proto !== this.protoSeen) {
+			this.protoSeen = proto
+			this.applyChannels(this.rawChannels)
+		}
 	}
 
 	/**
@@ -178,7 +224,13 @@ class State {
 	 * array position, so encoders with several HDMI inputs (ENC2/4/5/9) map correctly.
 	 */
 	viByChn(id) {
-		return this.vi.find((v) => v && v.chnId === id)
+		const hit = this.vi.find((v) => v && v.chnId != null && String(v.chnId) === String(id))
+		if (hit || this.vi.some((v) => v && v.chnId != null)) return hit
+		// Firmware that leaves chnId out (the manual does not list it): the entries
+		// follow the HDMI/SDI inputs in channel order.
+		const ports = this.channels.filter((c) => c.viIndex)
+		const i = ports.findIndex((c) => c.id === id)
+		return i >= 0 ? this.vi[i] : undefined
 	}
 
 	/**
@@ -191,7 +243,8 @@ class State {
 	channelPrefix(c) {
 		if (c.type === 'vi') {
 			const proto = this.viProto[c.id]
-			if (proto && /^(hdmi|sdi|vga|cvbs|dp)/.test(proto)) return proto.replace(/[^a-z0-9]+/g, '')
+			const pm = proto && proto.match(/^(hdmi|sdi|vga|cvbs|dp)/)
+			if (pm) return pm[1]
 			const m = String(c.name || '').toLowerCase().match(/hdmi|sdi|vga|cvbs|dp/)
 			if (m) return m[0]
 			return 'hdmi'
@@ -200,6 +253,9 @@ class State {
 	}
 
 	applyChannels(list) {
+		if (Array.isArray(list)) list = list.filter(Boolean)
+		this.rawChannels = list
+		this.protoSeen = JSON.stringify(this.viProto)
 		// Keep every channel (including the disabled ones — the encoder keeps a disabled
 		// channel in the list, so its slot never collapses) except the mix, sorted by
 		// the encoder's own channel id. That id is a permanent slot (the list has gaps, e.g.
@@ -210,6 +266,8 @@ class State {
 		const mix = Array.isArray(list) ? list.find((c) => c.type === 'mix') : null
 		this.mixId = mix ? Number(mix.id) : null
 		this.mixEnabled = mix ? !!mix.enable : null
+		// Kept apart from the inputs; a target that follows the Cut sends it.
+		this.mixChannel = mix ? { enable: !!mix.enable, vcodec: (mix.encv && mix.encv.codec) || 'close', acodec: (mix.enca && mix.enca.codec) || 'close' } : null
 		// A stable, human id per input: a type prefix plus a per-type ordinal taken in
 		// channel-id order. The first HDMI is always hdmi_in_1, the second net is always
 		// net_2, and so on — so a button bound to $(...:net_2_signal) keeps pointing at
@@ -247,9 +305,22 @@ class State {
 			if (c.viIndex) c.name = ofKind[c.kind] > 1 ? `${kind} In ${c.n}` : `${kind} In`
 			else if (!String(c.name || '').trim()) c.name = `${kind} ${c.n}`
 		}
+		// Two inputs with one name could not be told apart on a button, nor by a reader of
+		// the variables (a tally): such names get the input's kind and number added.
+		const same = {}
+		for (const c of this.channels) same[c.name] = (same[c.name] || 0) + 1
+		const used = new Set(Object.keys(same).filter((k) => same[k] === 1))
+		for (const c of this.channels) {
+			if (same[c.name] === 1) continue
+			const base = `${c.name} (${c.kind.toUpperCase()} ${c.n})`
+			let name = base
+			for (let k = 2; used.has(name); k++) name = `${base} ${k}`
+			used.add(name)
+			c.name = name
+		}
 		this.counts.inputs = this.channels.length
 		// So the UI re-publishes when the set of input slugs changes, not only its size.
-		this.inputsSig = this.channels.map((c) => c.slug).join(',')
+		this.inputsSig = this.channels.map((c) => `${c.slug}=${c.name}`).join(',')
 	}
 
 	/**
@@ -392,7 +463,7 @@ class State {
 	 * any extra entries past its slot count and the empty ones.
 	 */
 	visibleSources() {
-		const n = (this.layoutShapes[this.curLayId] || []).length || this.srcV.length
+		const n = (this.layoutShapes[this.curLayId] || []).length || (this.isSingleLayout(this.curLayId) === true ? 1 : this.srcV.length)
 		// A switched-off input left in a slot draws nothing there, so it is not seen.
 		return this.srcV.slice(0, n).filter((s) => s !== '-1' && this.channelById(s)?.enable !== false)
 	}
@@ -429,16 +500,24 @@ class State {
 	 * refused by the encoder, so a false here is the warning the start button shows.
 	 */
 	platformHasAudio(p) {
-		if (!p || p.srcA === 'close' || p.srcA == null) return false
-		const ch = this.channelById(p.srcA)
+		if (!p || p.srcA === 'close' || p.srcA === null) return false
+		if (p.srcA === undefined) return true // the firmware does not say: no warning
+		const ch = this.pushSource(p.srcA)
 		return !!ch && ch.acodec && ch.acodec !== 'close'
 	}
 
 	/** Whether a platform would carry video (its video source is encoding). */
 	platformHasVideo(p) {
-		if (!p || p.srcV === 'close' || p.srcV == null) return false
-		const ch = this.channelById(p.srcV)
+		if (!p || p.srcV === 'close' || p.srcV === null) return false
+		if (p.srcV === undefined) return true
+		const ch = this.pushSource(p.srcV)
 		return !!ch && ch.vcodec && ch.vcodec !== 'close'
+	}
+
+	/** The channel a push sends: an input, or the Mix for a target that follows the Cut. */
+	pushSource(id) {
+		if (this.mixId != null && id != null && String(id) === String(this.mixId)) return this.mixChannel || undefined
+		return this.channelById(id)
 	}
 
 	/** Milliseconds live, counted locally so the clock ticks between polls. */
@@ -451,7 +530,7 @@ class State {
 		const c = this.counts
 		// inputsSig is included so renaming the set of input slugs (e.g. a different encoder
 		// model with two HDMI) re-publishes the variable and feedback definitions.
-		return `${c.platforms}/${c.layouts}/${c.slots}/${c.inputs}/${this.inputsSig || ''}/${this.mixId}/${Object.keys(this.layoutShapes).join(',')}/${this.outputsKnown ? this.outputs.map((o) => o.label).join(',') : '?'}`
+		return `${c.platforms}/${c.layouts}/${c.slots}/${c.inputs}/${this.inputsSig || ''}/${this.layouts.map((l) => l && l.name).join(',')}/${this.mixId}/${Object.keys(this.layoutShapes).join(',')}/${this.outputsKnown ? this.outputs.map((o) => o.label).join(',') : '?'}`
 	}
 }
 

@@ -117,7 +117,7 @@ function getPresets(self) {
 			{ feedbackId: 'cpu_high', options: { threshold: 85 }, style: { bgcolor: ORANGE, color: WHITE } },
 			{ feedbackId: 'mem_high', options: { threshold: 85 }, style: { bgcolor: ORANGE, color: WHITE } },
 			// Last, so it wins: LINKPI / HANG or LINKPI / MEM n%, a reboot is due.
-			{ feedbackId: 'linkpi_health', options: { threshold: 90 } },
+			{ feedbackId: 'linkpi_health', options: { threshold: 75 } },
 		],
 	}
 	const statusIds = ['push_toggle', 'input_tile', 'system_tile']

@@ -11,6 +11,7 @@ const P = {
 	setEnc: '/link/encoder/set_enc_chns',
 	sys: '/link/system/get_sys_state',
 	net: '/link/system/get_net_state',
+	network: '/link/system/get_network',
 	deflay: '/link/layout/get_deflay_confs',
 	layout: '/link/layout/get_layout_confs',
 	setLayout: '/link/layout/set_layout_confs',

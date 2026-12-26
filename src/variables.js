@@ -8,6 +8,7 @@ function protocolLabel(p) {
 	if (!p) return '-'
 	if (p.type === 'webrtc') return 'WebRTC'
 	if (p.type === 'trtc') return 'TRTC'
+	if (/^srt:/i.test(String(p.path || ''))) return 'SRT'
 	return p.flvflags === 'ext_header' ? 'RTMP enhanced' : 'RTMP'
 }
 
@@ -91,6 +92,18 @@ function defineVariables(state, enableMix) {
 }
 
 /** The module's own link to the LinkPi: ok, hang (takes logins, drops sessions) or down. */
+/**
+ * scheme://host[:port] of an address, nothing after it: some addresses (WebRTC,
+ * SRT, a key-only RTMP URL) carry a token or key in the path or query. Without a
+ * scheme it could be a bare key, so nothing is shown; nor with an @ further on, when
+ * what comes first may be a user name and password.
+ */
+function serverOnly(url) {
+	const s = String(url || '').trim()
+	const m = s.match(/^([a-z][a-z0-9+.-]*:\/\/)(?:[^/?#]*@)?([^/?#@]+)/i)
+	return m && !s.slice(m[0].length).includes('@') ? m[1] + m[2] : ''
+}
+
 function linkVariables(state) {
 	const at = state.lastOkAt ? new Date(state.lastOkAt) : null
 	const p = (n) => String(n).padStart(2, '0')
@@ -142,7 +155,7 @@ function updateVariables(self, state, enableMix) {
 		values[`target_${n}_kbps`] = kbps
 		values[`target_${n}_up`] = kbps > 0 ? 'yes' : 'no'
 		// The server from the form, never the encoder path — that carries the stream key.
-		values[`target_${n}_url`] = String(self.config[`target_${n}_url`] || '')
+		values[`target_${n}_url`] = serverOnly(self.config[`target_${n}_url`])
 		// A target on the Mix follows the Cut: show what the Mix is putting out.
 		values[`target_${n}_source`] =
 			state.mixId != null && Number(p.srcV) === state.mixId
@@ -198,7 +211,9 @@ function updateVariables(self, state, enableMix) {
 		values.mix_source = mixNow(state)
 		const first = state.srcV[0] ?? '-1'
 		values.mix_source_id = state.isSingleLayout(state.curLayId) === false || first === '-1' ? '' : first
-		values.layout_name = state.curLayName
+		// Named only once the input list is read too: a named layout with empty slots
+		// means "nothing on screen" to a reader (the tally), not "not read yet".
+		values.layout_name = state.channels.length > 0 ? state.curLayName : ''
 		values.layout_id = state.curLayId
 		values.layout_count = state.counts.layouts
 		const names = state.srcA.map((id) => state.mixSourceLabel(id))
@@ -207,11 +222,16 @@ function updateVariables(self, state, enableMix) {
 		values.audio_has_sound = state.srcA.length > 0 ? 'yes' : 'no'
 		// Only the slots the current layout shows have a value: in single, slots 2
 		// and on stay empty even though the LinkPi keeps them (for the multi recall).
-		const shown = (state.layoutShapes[state.curLayId] || []).length || state.srcV.length
+		const shown = (state.layoutShapes[state.curLayId] || []).length || (state.isSingleLayout(state.curLayId) === true ? 1 : state.srcV.length)
 		for (let i = 0; i < state.counts.slots; i++) {
 			const n = i + 1
 			const id = i < shown ? (state.srcV[i] ?? '-1') : '-1'
-			values[`slot_${n}_source`] = id === '-1' ? '' : state.mixSourceLabel(id)
+			// '' until the input list is read (a bare channel id would match no input
+			// name), for a source that is not in the list, and for an input switched off
+			// on the LinkPi. slot_N_source_id still says what the slot holds.
+			const ch = state.channelById(id)
+			const shownHere = id !== '-1' && !!ch && ch.enable !== false
+			values[`slot_${n}_source`] = shownHere ? state.mixSourceLabel(id) : ''
 			values[`slot_${n}_source_id`] = id === '-1' ? '' : id
 		}
 	}

@@ -29,6 +29,7 @@ class AudioFollow {
 	}
 
 	mode(id) {
+		if (this.self.encoderKnown === false) return null
 		const m = this.modes()[String(id)]
 		return MODES.includes(m) ? m : null
 	}
@@ -55,6 +56,8 @@ class AudioFollow {
 	}
 
 	anyManaged() {
+		// The modes belong to one encoder: not used until it is known to be that one.
+		if (this.self.encoderKnown === false) return false
 		return Object.values(this.modes()).some((m) => MODES.includes(m))
 	}
 
@@ -89,17 +92,43 @@ class AudioFollow {
 		if (!self.enableMix || this.busy || !this.anyManaged() || st.curLayId < 0 || !st.channels.length) return
 		const want = this.desired(st.srcA, this.programOf(st.srcV))
 		const same = want.length === st.srcA.length && want.every((x) => st.srcA.includes(x))
-		if (same) return
+		if (same) {
+			// Taken: seen in a read made after the write (not in our own copy of it).
+			// The next correction, even to the same list, starts afresh.
+			if (st.layoutReads !== this.readsAtWrite) {
+				this.tries = 0
+				this.lastWant = null
+			}
+			return
+		}
 		// If the encoder keeps refusing a list, do not hammer it: retry the same list at
 		// most every 10 s.
 		const key = want.join(',')
 		if (key === this.lastWant && Date.now() - this.lastWriteAt < 10000) return
+		// The encoder keeps answering with another list (it may drop a source it does not
+		// have): after three tries leave it, rather than rewrite the layout every 10 s.
+		this.tries = key === this.lastWant ? (this.tries || 0) + 1 : 1
+		if (this.tries > 3) {
+			if (this.tries === 4) self.log('warn', `The LinkPi does not keep the audio list [${key}]; audio modes left as the LinkPi has them`)
+			return
+		}
 		this.busy = true
 		this.lastWant = key
 		this.lastWriteAt = Date.now()
 		try {
-			await self.serial(() => self.lph.post(P.setLayout, { layId: Number(st.curLayId), srcA: want }))
-			st.srcA = want
+			// Inside the write queue, from a fresh read: a Cut or layout recall queued
+			// before this has changed the layout, and the cached one would put it back.
+			const wrote = await self.serial(async () => {
+				const cur = await self.lph.get(P.layout)
+				const srcA = Array.isArray(cur.srcA) ? cur.srcA.map(String) : []
+				const srcV = Array.isArray(cur.srcV) ? cur.srcV.map(String) : []
+				const now = this.desired(srcA, this.programOf(srcV))
+				if (now.length === srcA.length && now.every((x) => srcA.includes(x))) return srcA
+				await self.lph.post(P.setLayout, { layId: Number(cur.curLayId), srcA: now })
+				return now
+			})
+			st.srcA = wrote
+			this.readsAtWrite = st.layoutReads
 			self.checkFeedbacks('audio_tile', 'audio_in_mix', 'no_audio_in_mix')
 		} catch (e) {
 			self.log('warn', 'Applying audio modes failed: ' + e.message)

@@ -6,13 +6,13 @@ A **LinkPi Companion module** for **LinkPi ENC encoders**. **Castika LinkpiConne
 
 ## What it does
 
-- **Push targets:** put each RTMP / SRT push target (YouTube, Facebook, your own server…) on and off air, one by one or all together
+- **Push targets:** put each RTMP push target (YouTube, Facebook, your own server…) on and off air, one by one or all together. WebRTC and TRTC targets are supported too.
 - **Live state on the buttons:** see per target whether the stream is really going out, with its bitrate
-- **Mix:** cut between inputs (HDMI, SDI, USB, network streams) and recall multi-picture layouts
+- **Mix:** cut between inputs (HDMI, SDI, USB, and network streams such as SRT, RTSP or RTMP) and recall multi-picture layouts
 - **HDMI output:** choose what goes to the HDMI output
 - **Audio:** OFF / ON / AFV per input, with level meters
 - **Status:** CPU, memory and temperature of the encoder
-- **Sync:** keep the push targets in Companion and on the LinkPi the same, in both directions
+- **Sync:** copy the push targets from Companion to the LinkPi, or from the LinkPi to Companion, when you choose to
 
 ## Install
 

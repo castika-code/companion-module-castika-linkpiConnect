@@ -1,7 +1,7 @@
 // The connection form, grouped into sections with help text and dividers. Fields
 // added in a later version are empty on older connections, so init fills them
-// with saveConfig. Each push target is its own group; empty groups past the last
-// filled one are hidden to keep the form short.
+// with saveConfig. Each push target is its own group; its fields show only while
+// its "In use" switch is on, to keep the form short.
 const { Regex } = require('@companion-module/base')
 
 // How many push-target slots the form offers. The encoder itself takes any number of
@@ -94,7 +94,7 @@ function getConfigFields(channels, config = {}) {
 
 		heading(
 			'sec_sync',
-			"---\n### Settings sync\nThe push targets live in two places: the targets below and the LinkPi's own Push list. Changes are not synced automatically. To sync, pick a direction and press **Save**. The sync runs once, then the choice returns to NONE.\n- **SYNC TO LINKPI** writes targets 1-10 below (name, protocol, address, key, source) into the LinkPi's Push list slots 1-10, all off air. Blocked while the LinkPi is pushing.\n- **SYNC TO COMPANION** reads the LinkPi's Push list slots 1-10 into the targets below, replacing them. Other changes made in this form in the same save are lost."
+			"---\n### Settings sync\nThe push targets live in two places: the targets below and the LinkPi's own Push list. Changes are not synced automatically. To sync, pick a direction and press **Save**. The sync runs once, then the choice returns to NONE.\n- **SYNC TO LINKPI** writes targets 1-10 below (name, protocol, address, key, source) into the LinkPi's Push list slots 1-10, all off air. Blocked while the LinkPi is pushing.\n- **SYNC TO COMPANION** reads the LinkPi's Push list slots 1-10 into the targets below, replacing them. Changes made to the targets in this form in the same save are lost."
 		),
 		{ type: 'dropdown', id: 'sync', label: 'Settings sync', width: 6, default: 'none', choices: SYNC_CHOICES },
 
@@ -113,7 +113,12 @@ function getConfigFields(channels, config = {}) {
 		fields.push({ type: 'dropdown', id: `target_${i}_protocol`, label: 'Protocol', width: 12, default: 'rtmp', choices: PROTOCOLS, isVisibleExpression: vis })
 		fields.push({ type: 'textinput', id: `target_${i}_url`, label: 'URL / server', width: 8, isVisibleExpression: vis })
 		fields.push({ type: 'secret-text', id: `target_${i}_key`, label: 'Stream key', width: 4, isVisibleExpression: vis })
+		// An address nobody can take apart: said here, where it can be put right.
+		const address = String(config[`target_${i}_url`] || '').trim()
+		if (address && !/^[a-z][a-z0-9+.-]*:\/\//i.test(address))
+			fields.push({ ...heading(`sec_t${i}_scheme`, `⚠ **Target ${i}: the address must start with rtmp:// (or srt://, https:// …).** As it is, a key in it cannot be told apart and stays readable in the URL field.`), isVisibleExpression: vis })
 		fields.push({ type: 'dropdown', id: `target_${i}_source`, label: 'Source', width: 8, default: 'keep', choices: sourceChoices, isVisibleExpression: vis })
+		fields.push({ type: 'secret-text', id: `target_${i}_login`, label: 'Login user:password (only if the server asks)', width: 4, isVisibleExpression: vis })
 	}
 
 	fields.push(
@@ -137,7 +142,9 @@ function getConfigFields(channels, config = {}) {
 		// but a form field, so saving this form keeps them.
 		{ type: 'textinput', id: 'audio_modes', label: 'Audio modes', width: 12, default: '', isVisibleExpression: 'false' },
 		// The layout last arranged on the encoder, recalled by the Layout button. Hidden.
-		{ type: 'textinput', id: 'prepared_layout', label: 'Prepared layout', width: 12, default: '', isVisibleExpression: 'false' }
+		{ type: 'textinput', id: 'prepared_layout', label: 'Prepared layout', width: 12, default: '', isVisibleExpression: 'false' },
+		// Which encoder the two above belong to (a short hash of its serial number). Hidden.
+		{ type: 'textinput', id: 'encoder_id', label: 'Encoder', width: 12, default: '', isVisibleExpression: 'false' }
 	)
 	return fields
 }
