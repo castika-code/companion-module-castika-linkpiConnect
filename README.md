@@ -1,6 +1,6 @@
-# LinkPi Connect: Bitfocus Companion module for LinkPi ENC encoders
+# LinkPi Companion module (LinkPi Connect)
 
-**Castika LinkpiConnect** lets you control a **LinkPi ENC encoder** from **Bitfocus Companion**, so you can run it from an **Elgato Stream Deck** or any other Companion surface. Third-party; not affiliated with LinkPi.
+A **LinkPi Companion module** for **LinkPi ENC encoders**. **Castika LinkpiConnect** lets you control a LinkPi encoder from **Bitfocus Companion**, so you can run it from an **Elgato Stream Deck** or any other Companion surface. Third-party; not affiliated with LinkPi.
 
 **This is a beta.** It has been tested on one device only; see [Tested on](#tested-on).
 
