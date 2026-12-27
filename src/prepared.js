@@ -30,13 +30,23 @@ class Prepared {
 		const s = this.self.state
 		// Only a layout known to be multi-picture; unknown (lists not read yet) waits.
 		if (!(s.curLayId >= 0) || s.isSingleLayout(s.curLayId) !== false) return
-		const n = (s.layoutShapes[s.curLayId] || []).length || s.srcV.length
+		const n = s.slotsShown()
+		if (n === null) return
 		const want = { layId: s.curLayId, srcV: s.srcV.slice(0, n).map(String) }
 		const cur = this.get()
 		if (cur && cur.layId === want.layId && cur.srcV.join(',') === want.srcV.join(',')) return
 		this.self.config.prepared_layout = JSON.stringify(want)
 		this.self.persistConfig()
 		this.self.log('info', `Prepared layout: ${s.curLayName || want.layId} [${want.srcV.join(', ')}]`)
+	}
+
+	/** A slot set by an action while a single picture is on air: it belongs to that layout. */
+	setSlot(i, source) {
+		const p = this.get()
+		if (!p || i >= p.srcV.length || p.srcV[i] === source) return
+		p.srcV[i] = source
+		this.self.config.prepared_layout = JSON.stringify(p)
+		this.self.persistConfig()
 	}
 
 	/** The layout's name as the encoder gives it. */

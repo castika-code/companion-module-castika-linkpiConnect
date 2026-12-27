@@ -3,6 +3,13 @@
 // pushes no events, so this is the only copy of its state.
 const { VIDEO_SOURCES, AUDIO_SOURCES, SINGLE_LAYOUT_NAMES } = require('./api.js')
 
+// After a start of our own the LinkPi's "not pushing" may just be late, or a gap while it
+// sets the push up. The one rule for it: START_MS in any case, and START_SEEN_MS as long
+// as it has not said once that it is pushing. That long the buttons show STOP, and every
+// action goes by it.
+const START_MS = 3000
+const START_SEEN_MS = 5000
+
 class State {
 	constructor() {
 		this.reachable = false
@@ -22,13 +29,17 @@ class State {
 		this.srcV = [] // channel id per slot, "-1" for empty
 		this.srcA = [] // channel ids in the audio mix
 		this.layoutShapes = {} // layId -> [{x, y, w, h, index}], the encoder's slot geometry
+		this.shapesRead = false // that file has been read (it may be empty)
 		this.volume = [] // [{L, R}] per channel id, 0-96
 		this.mixId = null // channel id of the mix (what is sent)
 		this.lastSound = {} // channel id -> last time its level moved while above the noise floor
+		this.volLast = {} // channel id -> its last level read, kept over a gap
 		this.volMoved = {} // channel id -> last time its reported level changed at all
 		this.inputOk = {} // channel id -> signal present, from enc.getInputState
 		this.snapHash = {} // channel id -> hash of its last preview snapshot
 		this.lastFrame = {} // channel id -> last time its snapshot changed
+		this.sameFrame = {} // channel id -> last time its snapshot was compared and had not changed
+		this.inputRead = false // enc.getInputState has been read
 
 		// Input / system
 		this.vi = [] // [{avalible, chnId, width, height, framerate, protocol, ...}] HDMI/SDI/VGA
@@ -45,6 +56,14 @@ class State {
 		// Shape markers, so the UI can re-define when counts change.
 		this.counts = { platforms: 0, layouts: 0, slots: 4, inputs: 0 } // slots 1-4 always exist, as empty ones
 		this.inputsSig = '' // the input slugs and names, for re-publishing on change
+		this.startedAt = 0 // when a start of our own was last taken by the LinkPi; 0 after a stop
+		this.sentAt = 0 // the same, but kept until the LinkPi has taken a stop after it
+		this.stoppedAt = 0 // when a stop of ours was last taken by the LinkPi
+		this.stopUnseen = false // a stop of ours was taken, and the LinkPi has not said so yet
+		this.stopEarly = false // and that stop came before its start was seen
+		this.leftOn = null // targets still switched on in its list then: indexes, or 'all'
+		this.pushSeenAt = 0 // when the LinkPi last said that it is pushing
+		this.endedAt = {} // target index or 'all' -> when it was last seen going off air
 		this.pushRead = false // the push state has been read since the LinkPi last answered
 		this.confRead = false // and so has the Push list
 		this.layoutReads = 0 // layouts read so far, to tell a fresh read from our own write
@@ -58,26 +77,99 @@ class State {
 
 	/** Whether it is known what is on air: until then no button says "ready". */
 	pushKnown() {
-		return !!this.reachable && this.pushRead && this.confRead
+		return !!this.reachable && this.pushRead && this.confRead && !this.confLost
 	}
 
 	/** The link was lost: what was on air then says nothing about now. */
 	forgetPush() {
+		// Nor about an older stop. One just taken still counts: the "pushing" read after a
+		// short gap may be from before it, and the next PUSH waits to hear.
+		if (Date.now() - this.stoppedAt > START_SEEN_MS) {
+			this.leftOn = null
+			this.stopUnseen = this.stopEarly = false
+		}
 		this.pushRead = false
 		this.confRead = false
 	}
 
-	applyPushState(d) {
+	/** Whether our own start may still be settling, whatever the LinkPi says. */
+	startSettling() {
+		const age = Date.now() - this.startedAt
+		return this.startedAt > 0 && (age <= START_MS || (age <= START_SEEN_MS && !(this.pushSeenAt > this.startedAt)))
+	}
+
+	/**
+	 * The LinkPi took a stop of ours. Until it says once that it is not pushing, a "pushing"
+	 * is from before, and `left` (targets that could not be switched off in its list) are
+	 * not on air for anyone.
+	 */
+	stopTaken() {
+		if (!this.leftBehind()) this.leftOn = null // too old to count any more
+		// Stopped before its start was seen: a "not pushing" may then be from before the start.
+		const unseen = this.sentAt > 0 && Date.now() - this.sentAt <= START_SEEN_MS && !(this.pushSeenAt > this.sentAt)
+		this.stopEarly = unseen || (this.stopEarly && this.stopUnseen)
+		this.startedAt = this.sentAt = 0
+		this.stopUnseen = true
+		this.stoppedAt = Date.now()
+		this.pushing = false
+	}
+
+	/** These (indexes, or 'all') may still be switched on in the list, with any left before. */
+	leaveOn(which) {
+		this.leftOn = which === 'all' || this.leftOn === 'all' ? 'all' : [...(this.leftOn || []), ...which]
+	}
+
+	isLeft(i) {
+		return this.leftOn === 'all' || !!this.leftOn?.includes(i)
+	}
+
+	/** The list was saved: only those of them that are still switched on in it are left. */
+	leftSaved(url) {
+		const still = url.map((t, i) => (t?.enable && this.isLeft(i) ? i : -1)).filter((i) => i >= 0)
+		this.leftOn = still.length ? still : null
+	}
+
+	/** Targets a stop of ours just now left switched on in the LinkPi's list, if any. */
+	leftBehind() {
+		return this.leftOn && Date.now() - this.stoppedAt <= START_SEEN_MS ? this.leftOn : null
+	}
+
+	/** Run a change of the push state, noting which broadcasts it ended ('all': the push). */
+	notingEnds(change) {
+		const on = () => (this.pushing ? this.platforms.map((t) => !!t?.enable) : [])
+		const was = on()
+		const wasPushing = this.pushing
+		change()
+		const is = on()
+		was.forEach((x, i) => {
+			if (x && !is[i]) this.endedAt[i] = Date.now()
+		})
+		if (wasPushing && !this.pushing) this.endedAt.all = Date.now()
+	}
+
+	applyPushState(d, at = Date.now()) {
 		this.pushRead = true
-		this.pushing = !!d.pushing
+		if (d.pushing) this.stopEarly = false
+		if (!d.pushing) {
+			if (!this.stopEarly || at - this.stoppedAt > START_SEEN_MS) {
+				this.stopUnseen = this.stopEarly = false
+				this.leftOn = null
+			}
+		} else if (!this.stopUnseen || (this.startedAt > 0 && at - this.startedAt > START_SEEN_MS)) {
+			this.stopUnseen = false
+			this.pushSeenAt = at
+		}
+		const late = !d.pushing && this.pushing && this.startSettling()
+		this.notingEnds(() => (this.pushing = !!d.pushing || late))
 		this.duration = Number(d.duration) || 0
-		this.durationAt = Date.now()
+		this.durationAt = at
 		this.speed = Array.isArray(d.speed) ? d.speed.map((n) => Number(n) || 0) : []
 	}
 
 	applyPushConf(d) {
 		this.confRead = Array.isArray(d?.url)
-		this.platforms = this.confRead ? d.url.map((t) => t || {}) : []
+		this.confLost = false // set when the list can no longer be read while the rest can
+		this.notingEnds(() => (this.platforms = this.confRead ? d.url.map((t) => t || {}) : []))
 		this.autorun = !!d?.autorun
 		this.counts.platforms = this.platforms.length
 	}
@@ -89,6 +181,7 @@ class State {
 
 	/** The encoder's slot geometry per layout id, from its defLays.json. */
 	applyLayoutShapes(list) {
+		this.shapesRead = true
 		this.layoutShapes = {}
 		for (const l of Array.isArray(list) ? list : []) {
 			const slots = (Array.isArray(l?.layouts) ? l.layouts : []).map((s) => s?.pos).filter(Boolean)
@@ -106,9 +199,11 @@ class State {
 		next.forEach((v, ch) => {
 			// When a stream dies the encoder keeps reporting its last level, unchanged.
 			// Real sound always moves, so only a level that moved counts as sound.
-			const p = prev[ch]
-			const moved = !p || p.L !== v.L || p.R !== v.R
-			if (moved) this.volMoved[ch] = now
+			const p = this.volLast[ch]
+			this.volLast[ch] = v
+			// The first level ever read is no movement: it may be that last one.
+			const moved = !!p && (p.L !== v.L || p.R !== v.R)
+			if (moved || !this.volMoved[ch]) this.volMoved[ch] = now
 			if (moved && (v.L >= State.ALIVE_FROM || v.R >= State.ALIVE_FROM)) this.lastSound[ch] = now
 		})
 		return changed
@@ -125,6 +220,13 @@ class State {
 	applyInputState(list) {
 		this.inputOk = {}
 		for (const i of Array.isArray(list) ? list : []) if (i && i.chnId != null) this.inputOk[i.chnId] = !!i.avalible
+		if (Array.isArray(list)) this.inputRead = true
+	}
+
+	/** The signal flags stopped coming: HDMI/SDI go by get_vi_state again, USB is not known. */
+	forgetInputState() {
+		this.inputOk = {}
+		this.inputRead = false
 	}
 
 	/**
@@ -154,7 +256,26 @@ class State {
 	applySnap(id, hash) {
 		const prev = this.snapHash[id]
 		this.snapHash[id] = hash
-		if (prev !== undefined && prev !== hash) this.lastFrame[id] = Date.now()
+		if (prev === undefined) return
+		if (prev !== hash) this.lastFrame[id] = Date.now()
+		else this.sameFrame[id] = Date.now()
+	}
+
+	/**
+	 * What is wrong with an input, in a word or two for a button: OFF (switched off on
+	 * the encoder), NO SIGNAL, or '' when it is fine or not known yet. A network input
+	 * only shows that its picture stands still and it is silent, which a still slide
+	 * does too, so there it says NO SIGNAL? with a question mark.
+	 */
+	inputAlert(id) {
+		const ch = this.channelById(id)
+		if (!ch) return ''
+		if (!ch.enable) return 'OFF'
+		if (this.hasSignal(id)) return ''
+		if (ch.type === 'vi') return this.inputOk[ch.id] !== undefined || this.viByChn(ch.id) ? 'NO SIGNAL' : ''
+		if (ch.type === 'usb') return this.inputRead ? 'NO SIGNAL' : ''
+		if (ch.type === 'net') return Date.now() - (this.sameFrame[ch.id] || 0) < State.SNAP_FRESH_MS ? 'NO SIGNAL?' : ''
+		return ''
 	}
 
 	/** Whether a channel can carry sound (a colour key or a still image cannot). */
@@ -173,6 +294,17 @@ class State {
 		const name = l ? l.name : Number(id) === this.curLayId ? this.curLayName : ''
 		if (!name) return null
 		return SINGLE_LAYOUT_NAMES.includes(name) || /single|单/i.test(name)
+	}
+
+	/**
+	 * How many slots the current layout shows. Null while that is not known yet: the
+	 * LinkPi lists old sources past them, which must not pass for being on screen.
+	 */
+	slotsShown() {
+		const shape = this.layoutShapes[this.curLayId]
+		if (shape) return shape.length
+		if (this.isSingleLayout(this.curLayId) === true) return 1
+		return this.shapesRead ? this.srcV.length : null
 	}
 
 	applyLayout(d) {
@@ -267,7 +399,7 @@ class State {
 		this.mixId = mix ? Number(mix.id) : null
 		this.mixEnabled = mix ? !!mix.enable : null
 		// Kept apart from the inputs; a target that follows the Cut sends it.
-		this.mixChannel = mix ? { enable: !!mix.enable, vcodec: (mix.encv && mix.encv.codec) || 'close', acodec: (mix.enca && mix.enca.codec) || 'close' } : null
+		this.mixChannel = mix ? { enable: !!mix.enable, enable2: mix.enable2, vcodec: (mix.encv && mix.encv.codec) || 'close', acodec: (mix.enca && mix.enca.codec) || 'close' } : null
 		// A stable, human id per input: a type prefix plus a per-type ordinal taken in
 		// channel-id order. The first HDMI is always hdmi_in_1, the second net is always
 		// net_2, and so on — so a button bound to $(...:net_2_signal) keeps pointing at
@@ -280,7 +412,7 @@ class State {
 			// hdmi_in_1 against hdmi_out_1. USB and network inputs have no output twin.
 			const n = counters[prefix]
 			const key = c.type === 'vi' ? `${prefix}_in` : prefix
-			const entry = { id: c.id, name: c.name, type: c.type, enable: !!c.enable, kind: prefix, key, n, slug: `${key}_${n}` }
+			const entry = { id: c.id, name: c.name, type: c.type, enable: !!c.enable, enable2: c.enable2, kind: prefix, key, n, slug: `${key}_${n}` }
 			// Codecs tell whether a channel is actually encoding; a push of a channel
 			// whose video or audio codec is "close" carries nothing (the encoder rejects a
 			// silent RTMP push), so the feedbacks read these to warn on the button.
@@ -463,18 +595,26 @@ class State {
 	 * any extra entries past its slot count and the empty ones.
 	 */
 	visibleSources() {
-		const n = (this.layoutShapes[this.curLayId] || []).length || (this.isSingleLayout(this.curLayId) === true ? 1 : this.srcV.length)
+		const n = this.slotsShown() ?? 0
 		// A switched-off input left in a slot draws nothing there, so it is not seen.
 		return this.srcV.slice(0, n).filter((s) => s !== '-1' && this.channelById(s)?.enable !== false)
 	}
 
-	/** A short name for a source, to fit inside a small layout slot. */
+	/**
+	 * A short name for a source, to fit inside a small layout slot. The small letters
+	 * drawn there are A-Z and 0-9 only: an input named in another script goes by its kind
+	 * and number (NET1), never by nothing, which would draw its slot as empty.
+	 */
 	shortSourceName(id) {
 		const s = String(id)
 		if (s === '-1') return ''
 		const name = this.mixSourceLabel(s).toUpperCase()
 		const known = { USBCAM: 'USB', COLORKEY: 'KEY', IMAGE: 'IMG', FILE: 'FILE' }
-		return known[name] || name.replace(/[^A-Z0-9-]/g, '')
+		if (known[name]) return known[name]
+		const ch = this.channelById(s)
+		const plain = name.replace(/[^A-Z0-9-]/g, '')
+		const other = /\p{L}/u.test(name.replace(/[A-Z]/g, ''))
+		return (!other && /[A-Z0-9]/.test(plain) && plain) || (ch ? `${ch.kind}${ch.n}`.toUpperCase() : s)
 	}
 
 	/** A mix source id (video slot or audio entry) as a readable name. */
@@ -503,7 +643,7 @@ class State {
 		if (!p || p.srcA === 'close' || p.srcA === null) return false
 		if (p.srcA === undefined) return true // the firmware does not say: no warning
 		const ch = this.pushSource(p.srcA)
-		return !!ch && ch.acodec && ch.acodec !== 'close'
+		return !!ch && this.encodes(ch, p) && !!ch.acodec && ch.acodec !== 'close'
 	}
 
 	/** Whether a platform would carry video (its video source is encoding). */
@@ -511,7 +651,15 @@ class State {
 		if (!p || p.srcV === 'close' || p.srcV === null) return false
 		if (p.srcV === undefined) return true
 		const ch = this.pushSource(p.srcV)
-		return !!ch && ch.vcodec && ch.vcodec !== 'close'
+		return !!ch && this.encodes(ch, p) && !!ch.vcodec && ch.vcodec !== 'close'
+	}
+
+	/**
+	 * Whether the stream of the channel this target sends is switched on: `enable` is the
+	 * channel's master switch, and the sub stream has one of its own as well.
+	 */
+	encodes(ch, p) {
+		return ch.enable !== false && (p.stream !== 'sub' || ch.enable2 !== false)
 	}
 
 	/** The channel a push sends: an input, or the Mix for a target that follows the Cut. */
@@ -543,6 +691,8 @@ State.TYPE_PREFIX = { usb: 'usb', net: 'net', colorKey: 'colorkey', image: 'imag
 // and how long after its last sound a network input still counts as live.
 State.ALIVE_FROM = 12
 State.SIGNAL_HOLD_MS = 5000
+// How long a compared snapshot still says something about now (one is taken every 2 s).
+State.SNAP_FRESH_MS = 10000
 // A level that has not changed at all for this long is a frozen last reading.
 State.FROZEN_MS = 3000
 

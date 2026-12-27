@@ -153,6 +153,14 @@ class Lph {
 		return res.json()
 	}
 
+	/** The slot geometry of the layouts; [] when this LinkPi has no such file. */
+	shapes() {
+		return this.file('/config/defLays.json').catch((e) => {
+			if (/: HTTP 4\d\d$/.test(e?.message) || e instanceof SyntaxError) return []
+			throw e
+		})
+	}
+
 	fetchOnce(url, init) {
 		// An empty host would make http:///link/... parse as a host named "link".
 		if (!this.host) return Promise.reject(new Error('no LinkPi IP address set'))
@@ -193,6 +201,7 @@ class Lph {
 
 	/** One request, answering a Digest challenge if one comes back. */
 	async raw(method, path, { query, body } = {}) {
+		const logins = this.logins
 		const uri = path + (query ? '?' + new URLSearchParams(query).toString() : '')
 		const url = this.base + uri
 		const headers = {}
@@ -218,7 +227,8 @@ class Lph {
 			}
 		}
 		const sc = res.headers.get('set-cookie')
-		if (sc) this.cookie = sc.split(';')[0]
+		// Not from a request sent before the latest login: its session is gone.
+		if (sc && logins === this.logins) this.cookie = sc.split(';')[0]
 		let json = null
 		try {
 			json = await res.json()
@@ -271,6 +281,7 @@ class Lph {
 	}
 
 	async loginOnce(gen = this.gen) {
+		this.logins = (this.logins || 0) + 1
 		this.cookie = null
 		this.hashes = null
 		const r = await this.raw('GET', '/link/user/lph_login', {

@@ -57,6 +57,7 @@ function defineVariables(state, enableMix) {
 		defs[`${s}_resolution`] = { name: `${ch.name}: resolution` }
 		defs[`${s}_status`] = { name: `${ch.name}: status` }
 		defs[`${s}_enabled`] = { name: `${ch.name}: enabled` }
+		defs[`${s}_alert`] = { name: `${ch.name}: NO SIGNAL / OFF (empty when fine)` }
 	}
 	defs.inputs_summary = { name: 'Inputs detected on the encoder (e.g. 2 HDMI · 1 SDI · 4 NET)' }
 	const inKeys = state.inputKeys()
@@ -197,6 +198,7 @@ function updateVariables(self, state, enableMix) {
 		values[`${s}_resolution`] = res
 		values[`${s}_status`] = status
 		values[`${s}_enabled`] = ch.enable ? 'on' : 'off'
+		values[`${s}_alert`] = state.inputAlert(ch.id)
 	}
 	values.inputs_summary = state.inputSummary()
 	const inKeys = state.inputKeys()
@@ -211,9 +213,10 @@ function updateVariables(self, state, enableMix) {
 		values.mix_source = mixNow(state)
 		const first = state.srcV[0] ?? '-1'
 		values.mix_source_id = state.isSingleLayout(state.curLayId) === false || first === '-1' ? '' : first
-		// Named only once the input list is read too: a named layout with empty slots
+		const shown = state.slotsShown()
+		// Named only once the input list and the slot count are read too: a named layout with empty slots
 		// means "nothing on screen" to a reader (the tally), not "not read yet".
-		values.layout_name = state.channels.length > 0 ? state.curLayName : ''
+		values.layout_name = state.channels.length > 0 && shown !== null ? state.curLayName : ''
 		values.layout_id = state.curLayId
 		values.layout_count = state.counts.layouts
 		const names = state.srcA.map((id) => state.mixSourceLabel(id))
@@ -222,10 +225,9 @@ function updateVariables(self, state, enableMix) {
 		values.audio_has_sound = state.srcA.length > 0 ? 'yes' : 'no'
 		// Only the slots the current layout shows have a value: in single, slots 2
 		// and on stay empty even though the LinkPi keeps them (for the multi recall).
-		const shown = (state.layoutShapes[state.curLayId] || []).length || (state.isSingleLayout(state.curLayId) === true ? 1 : state.srcV.length)
 		for (let i = 0; i < state.counts.slots; i++) {
 			const n = i + 1
-			const id = i < shown ? (state.srcV[i] ?? '-1') : '-1'
+			const id = i < (shown ?? 0) ? (state.srcV[i] ?? '-1') : '-1'
 			// '' until the input list is read (a bare channel id would match no input
 			// name), for a source that is not in the list, and for an input switched off
 			// on the LinkPi. slot_N_source_id still says what the slot holds.

@@ -5,7 +5,7 @@
   "name": "Castika LinkpiConnect",
   "shortname": "Castika_LinkpiConnect",
   "description": "LinkPi Connect: control LinkPi ENC encoders from Companion and Stream Deck. Put push targets on and off air, switch the mix, and see on the buttons whether the stream is going out.",
-  "version": "0.1.95",
+  "version": "0.1.106",
   "license": "MIT",
   "repository": "git+https://github.com/castika-code/companion-module-castika-linkpiConnect.git",
   "bugs": "https://github.com/castika-code/companion-module-castika-linkpiConnect/issues",

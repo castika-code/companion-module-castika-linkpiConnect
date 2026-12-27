@@ -16,6 +16,8 @@ class Poll {
 		this.slow = null
 		this.clock = null
 		this.failures = 0
+		this.inputFails = 0
+		this.pushConfFails = 0
 		this.runId = 0
 	}
 
@@ -42,6 +44,8 @@ class Poll {
 		this.busy = {}
 		this.rerun = {}
 		this.layoutFails = 0
+		this.inputFails = 0
+		this.pushConfFails = 0
 		this.extrasBusy = false
 	}
 
@@ -84,6 +88,50 @@ class Poll {
 		return true
 	}
 
+	/**
+	 * A read that goes along with a main one. One of a kind at a time, unless a write made
+	 * the one under way out of date. Its answer is applied by applyBeside(), or by itself
+	 * when it comes later than that.
+	 */
+	beside(kind, get, apply, miss) {
+		const { self, runId: run } = this
+		const { writes } = self
+		const sides = (this.sides = this.sides || {})
+		const busy = sides[kind]
+		if (busy && busy.writes === writes && busy.run === run) return busy
+		const s = (sides[kind] = { writes, run, apply, miss })
+		s.done = get()
+			.catch(() => null)
+			.then((v) => {
+				if (sides[kind] === s) delete sides[kind]
+				s.here = true
+				s.value = v
+				if (!s.late || run !== this.runId || writes !== self.writes) return
+				s.settled = true // here, so not again by a tick that is waiting for it too
+				if (v) apply(v)
+				else miss?.()
+				this.after(false)
+			})
+			.catch(() => {}) // an answer of the wrong shape, after its turn
+		return s
+	}
+
+	applyBeside(sides) {
+		for (const s of sides) {
+			if (s.settled) continue
+			if (!s.here) s.late = true
+			else if (s.value) s.apply(s.value)
+			else s.miss?.()
+		}
+	}
+
+	/** Wait for all of these, but no longer than `ms`. */
+	async within(ms, promises) {
+		let timer
+		await Promise.race([Promise.all(promises), new Promise((r) => (timer = setTimeout(r, ms)))])
+		clearTimeout(timer)
+	}
+
 	async fastTick() {
 		const { self } = this
 		const held = self.lph.held?.()
@@ -92,28 +140,39 @@ class Poll {
 		const writes = self.writes
 		try {
 			const extras = this.readExtras(run)
-			const [pstate, vi, layout] = await Promise.all([
-				self.lph.get(P.pushState),
-				self.lph.get(P.vi).catch(() => null),
-				self.enableMix ? self.lph.get(P.layout).catch(() => null) : null,
-			])
-			// Normally there by now; never waited for long, so they cannot hold up the
-			// push state and the layout.
-			let timer
-			await Promise.race([extras, new Promise((r) => (timer = setTimeout(r, 300)))])
-			clearTimeout(timer)
-			if (this.stale('fast', writes, run)) return
-			self.state.applyPushState(pstate)
-			if (vi) self.state.applyVi(vi)
-			if (layout) {
-				this.layoutFails = 0
-				self.state.applyLayout(layout)
-			} else if (self.enableMix && (++this.layoutFails === 2 || !self.state.reachable) && self.state.curLayId >= 0) {
-				// The rest answers but the layout does not: better "not known" than an old
-				// picture shown as on air, here or on a tally reading the variables.
-				self.log('warn', 'The LinkPi does not answer what the mix shows: layout and slots are shown as unknown until it does')
-				self.state.forgetLayout()
+			const vi = this.beside('vi', () => self.lph.get(P.vi), (v) => self.state.applyVi(v))
+			const layout = self.enableMix
+				? this.beside(
+						'layout',
+						() => self.lph.get(P.layout),
+						(d) => {
+							this.layoutFails = 0
+							self.state.applyLayout(d)
+						},
+						() => {
+							if ((++this.layoutFails !== 2 && self.state.reachable) || !(self.state.curLayId >= 0)) return
+							// The rest answers but the layout does not: better "not known" than an old
+							// picture shown as on air, here or on a tally reading the variables.
+							self.log('warn', 'The LinkPi does not answer what the mix shows: layout and slots are shown as unknown until it does')
+							self.state.forgetLayout()
+						},
+					)
+				: null
+			const pstate = await self.lph.get(P.pushState)
+			const pushAt = Date.now()
+			// On the buttons at once: another read that hangs must not hold it up.
+			if (self.state.reachable && !this.failures && run === this.runId && self.writes === writes) {
+				self.state.applyPushState(pstate, pushAt)
+				self.showPush?.()
 			}
+			// Back after an outage the layout is waited for: never Ok over an old one.
+			if (layout && !self.state.reachable) await layout.done
+			// The others are normally there by now, and never waited for long, so they
+			// cannot hold up the push state.
+			await this.within(300, [extras, vi.done, layout?.done])
+			if (this.stale('fast', writes, run)) return
+			self.state.applyPushState(pstate, pushAt)
+			this.applyBeside(layout ? [vi, layout] : [vi])
 			self.state.lastOkAt = Date.now()
 		} catch (e) {
 			return this.fail(e, run)
@@ -140,7 +199,11 @@ class Poll {
 		const [inputs, volume] = await Promise.all([self.lph.rpc('enc.getInputState').catch(() => null), self.lph.rpc('enc.getVolume').catch(() => null)])
 		if (run !== this.runId) return
 		this.extrasBusy = false
-		if (inputs) self.state.applyInputState(inputs)
+		// Missing twice while the rest answers: old flags must not pass for what is there now.
+		if (inputs) {
+			this.inputFails = 0
+			self.state.applyInputState(inputs)
+		} else if (self.state.reachable && ++this.inputFails >= 2) self.state.forgetInputState()
 		if (volume) self.state.applyVolume(volume)
 	}
 
@@ -150,34 +213,39 @@ class Poll {
 		const writes = self.writes
 		const run = this.runId
 		try {
-			const [push, sys, enc, out] = await Promise.all([
-				self.lph.get(P.pushConf),
-				self.lph.get(P.sys).catch(() => null),
-				self.lph.get(P.enc).catch(() => null),
-				self.lph.get(P.output).catch(() => null),
-			])
-			if (this.stale('slow', writes, run)) return
-			self.state.applyPushConf(push)
-			// Drawn at once, before the reads below: a press goes by what is known here, so the
-			// button must show the same.
-			self.showPush?.()
-			self.state.applySys(sys)
-			if (enc) self.state.applyChannels(enc)
-			if (out) self.state.applyOutputs(out)
+			// The rest is read beside the Push list: none of it holds the target buttons up.
+			const { state } = self
+			const sides = [
+				this.beside('sys', () => self.lph.get(P.sys), (d) => state.applySys(d)),
+				this.beside('enc', () => self.lph.get(P.enc), (d) => state.applyChannels(d)),
+				this.beside('out', () => self.lph.get(P.output), (d) => state.applyOutputs(d)),
+			]
 			if (self.enableMix) {
-				const deflay = await self.lph.get(P.deflay).catch(() => null)
-				if (run !== this.runId) return
-				if (deflay) self.state.applyLayouts(deflay)
+				sides.push(this.beside('deflay', () => self.lph.get(P.deflay), (d) => state.applyLayouts(d)))
 				// The slot geometry is read at connect; if that failed (the encoder was
 				// down), keep asking until it comes.
-				if (!Object.keys(self.state.layoutShapes).length) {
-					const shapes = await self.lph.file('/config/defLays.json').catch(() => null)
-					if (run !== this.runId) return
-					if (shapes) self.state.applyLayoutShapes(shapes)
-				}
+				if (!Object.keys(state.layoutShapes).length) sides.push(this.beside('shapes', () => self.lph.shapes(), (d) => state.applyLayoutShapes(d)))
 			}
+			const push = await self.lph.get(P.pushConf)
+			this.pushConfFails = 0
+			// Drawn at once, before the rest: a press goes by what is known here, so the button
+			// must show the same.
+			const show = () => {
+				state.applyPushConf(push)
+				self.showPush?.()
+			}
+			if (state.reachable && run === this.runId && self.writes === writes) show()
+			await this.within(1500, sides.map((s) => s.done))
+			if (this.stale('slow', writes, run)) return
+			show()
+			this.applyBeside(sides)
 			this.slowFailed = false
 		} catch (e) {
+			// Twice without the Push list: which targets are on is no longer known.
+			if (run === this.runId && self.state.reachable && ++this.pushConfFails >= 2 && !self.state.confLost) {
+				self.state.confLost = true
+				self.showPush?.()
+			}
 			// Whether the LinkPi is there is the fast read's to say.
 			if (run === this.runId && self.state.reachable && !this.slowFailed) {
 				this.slowFailed = true
@@ -256,7 +324,7 @@ class Poll {
 		// The variables are otherwise only refreshed after a good poll.
 		self.setVariableValues({ ...linkVariables(self.state), reachable: 'no' })
 		// The buttons that show the link, once per change rather than every tick.
-		if (was !== `${self.state.reachable}|${self.state.sessionRefused}`) self.checkFeedbacks('device_reachable', 'linkpi_health', 'reboot_needed', 'push_all_tile', 'target_tile')
+		if (was !== `${self.state.reachable}|${self.state.sessionRefused}`) self.checkFeedbacks('device_reachable', 'linkpi_health', 'reboot_needed', 'push_all_tile', 'target_tile', 'push_state_style')
 		if (!self.state.sessionRefused) return self.setFailure(redact(e.message))
 		// The encoder takes the login but drops the session. Read its memory
 		// use, so the red status can say how full it is: one read at a time, at most

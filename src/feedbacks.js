@@ -32,11 +32,12 @@ function getFeedbacks(self) {
 	fb.push_state_style = {
 		type: 'advanced',
 		name: 'Push: State color (IDLE black / CONN orange / LIVE blinking red)',
-		description: 'Black when idle, orange while connecting, slow red blink when live, a fast orange flash when the push has stalled.',
+		description: 'Black when idle, grey text when the LinkPi does not answer, orange while connecting, slow red blink when live, a fast orange flash when the push has stalled.',
 		affectedProperties: ['bgcolor', 'color'],
 		options: [],
 		callback: () => {
 			if (!state.pushing) return { bgcolor: BLACK, color: WHITE }
+			if (!state.reachable || !state.pushRead) return { bgcolor: BLACK, color: GREY } // as last seen
 			return { bgcolor: self.blink.color(undefined, state.speed.reduce((a, b) => a + b, 0)), color: WHITE }
 		},
 	}
@@ -44,11 +45,13 @@ function getFeedbacks(self) {
 		type: 'advanced',
 		name: 'Push: PUSH ALL / STOP ALL button (label and color)',
 		description:
-			'Green PUSH ALL: ready, a press sends every target in use. Greyed out: no target is in use, or the LinkPi has not said yet what is on air. STOP ALL with a slow red blink: on air, a press ends every broadcast. A fast orange flash: on air but no data.',
+			'Green PUSH ALL: ready, a press sends every target in use. Greyed out: no target is in use, or the LinkPi has not said yet what is on air. Grey STOP ALL: on air when last seen, the LinkPi does not answer; a press still stops. STOP ALL with a slow red blink: on air, a press ends every broadcast. A fast orange flash: on air but no data.',
 		affectedProperties: ['text', 'color', 'bgcolor'],
 		options: [],
 		callback: () => {
 			if (state.pushing) {
+				// Not answering: on air when last seen. A press still stops.
+				if (!state.reachable || !state.pushRead) return { bgcolor: BLACK, color: GREY, text: 'STOP\\nALL' }
 				return { bgcolor: self.blink.color(undefined, state.speed.reduce((a, b) => a + b, 0)), color: WHITE, text: 'STOP\\nALL' }
 			}
 			const ready = state.pushKnown() && state.platforms.some((p, i) => self.targetInUse(i))
@@ -59,16 +62,19 @@ function getFeedbacks(self) {
 		type: 'advanced',
 		name: 'Push: Target button (PUSH/STOP label and color)',
 		description:
-			'Greyed out: not in use in the connection settings (never sent). Grey PUSH: the LinkPi has not said yet what is on air. Green PUSH: in use, ready. STOP with a slow red blink: on air. STOP with a fast orange flash: on air but no data (stalled).',
+			'Greyed out name: not in use in the connection settings (never sent; if it is on air all the same it shows STOP and can be stopped). Grey STOP: on air when last seen, the LinkPi does not answer; a press still stops. Grey PUSH: the LinkPi has not said yet what is on air. Green PUSH: in use, ready. STOP with a slow red blink: on air. STOP with a fast orange flash: on air but no data (stalled).',
 		affectedProperties: ['text', 'color', 'bgcolor'],
 		options: [{ type: 'dropdown', id: 'platform', label: 'Target', choices: platformChoices(self), default: 0 }],
 		callback: (f) => {
 			const i = Number(f.options.platform)
 			const p = state.platforms[i] || {}
 			const name = self.targetLabel(i)
-			// Out of use in the form (or no URL): locked, greyed out, never sent.
-			if (!self.targetInUse(i)) return { bgcolor: BLACK, color: GREY, text: name }
 			const onAir = p.enable && state.pushing
+			// Out of use in the form (or no URL): locked, greyed out, never sent. On air all the
+			// same (taken out of use since, or started on the LinkPi): shown, and can be stopped.
+			if (!onAir && !self.targetInUse(i)) return { bgcolor: BLACK, color: GREY, text: name }
+			// The LinkPi, or its Push list, does not answer: on air when last seen. A press still stops.
+			if (onAir && !state.pushKnown()) return { bgcolor: BLACK, color: GREY, text: `STOP\\n${name}` }
 			if (!onAir && !state.pushKnown()) return { bgcolor: BLACK, color: GREY, text: `PUSH\\n${name}` }
 			// In use and not on air: ready to go.
 			if (!onAir) return { bgcolor: GREEN, color: WHITE, text: `PUSH\\n${name}` }
@@ -226,11 +232,12 @@ function getFeedbacks(self) {
 	fb.linkpi_health = {
 		type: 'advanced',
 		name: 'System: LinkPi hang / memory warning (text and color)',
-		description: 'LINKPI / HANG while the LinkPi takes logins but answers nothing; LINKPI / MEM n% once its memory is at or over the limit. Either way it wants a reboot.',
+		description: 'LINKPI / DOWN while the LinkPi does not answer. LINKPI / HANG while it takes logins but answers nothing, LINKPI / MEM n% once its memory is at or over the limit: either way it wants a reboot.',
 		affectedProperties: ['text', 'bgcolor', 'color'],
 		options: [{ type: 'number', id: 'threshold', label: 'Memory at or over (%)', default: 75, min: 50, max: 100 }],
 		callback: (f) => {
 			if (state.sessionRefused) return { text: 'LINKPI\nHANG', bgcolor: ORANGE, color: WHITE }
+			if (!state.reachable) return { text: 'LINKPI\nDOWN', bgcolor: ORANGE, color: WHITE }
 			if (state.mem >= Number(f.options.threshold)) return { text: `LINKPI\nMEM ${state.mem}%`, bgcolor: ORANGE, color: WHITE }
 			return {}
 		},

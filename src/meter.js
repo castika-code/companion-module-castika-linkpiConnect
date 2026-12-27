@@ -85,8 +85,22 @@ class Meter {
 		this.stop()
 	}
 
+	/** No levels can be read: bars, peak lines and clip lamps go out, drawn once. */
+	silence() {
+		const lit = Object.keys(this.holds).length || Object.keys(this.clipUntil).length
+		this.holds = {}
+		this.clipUntil = {}
+		this.lastLit = ''
+		if (this.self.state.applyVolume([]) || lit) this.self.checkFeedbacks('audio_meter')
+	}
+
 	async tick() {
-		if (this.busy || this.self.lph.held?.()) return // a slow answer is never stacked; nothing during a login hold
+		if (this.busy) return // a slow answer is never stacked
+		if (this.self.lph.held?.()) {
+			// Nothing is asked during a login hold, and the last level is not shown as if live.
+			this.silence()
+			return
+		}
 		this.busy = true
 		try {
 			const list = await this.self.lph.rpc('enc.getVolume')
@@ -103,7 +117,7 @@ class Meter {
 		} catch (e) {
 			if (!this.failed) this.self.log('warn', 'Reading audio levels failed: ' + e.message)
 			this.failed = true
-			if (this.self.state.applyVolume([])) this.self.checkFeedbacks('audio_meter')
+			this.silence()
 		} finally {
 			this.busy = false
 		}

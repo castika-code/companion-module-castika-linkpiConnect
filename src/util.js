@@ -80,4 +80,42 @@ function redact(text) {
 	return String(text).replace(/passwd=[^&\s"']*/g, 'passwd=***')
 }
 
-module.exports = { hhmmss, resolution, labelFor, netProtocol, splitLogin, splitAddress, joinAddress, redact }
+/** About how wide a text is on a button, in units of the letter height. */
+function textWidth(str) {
+	let w = 0
+	for (const c of str) {
+		if (/[iljtfI.,:;'|!()[\] ]/.test(c)) w += 0.28
+		else if (/[mwMW@%]/.test(c)) w += /[mw]/.test(c) ? 0.85 : 1
+		else if (c.codePointAt(0) >= 0x1100) w += 0.95
+		else w += /[A-Z]/.test(c) ? 0.7 : 0.56
+	}
+	return w
+}
+
+/**
+ * A name that leaves room for two more lines on a button: as it is when it takes at most
+ * two lines, else cut to two with an ellipsis. (A button holds four lines of size 14.)
+ */
+const LINE_WIDTH = 4.4
+function twoLines(name) {
+	const lines = ['']
+	for (const word of String(name).trim().split(/\s+/)) {
+		const joined = lines.at(-1) ? `${lines.at(-1)} ${word}` : word
+		if (textWidth(joined) <= LINE_WIDTH) {
+			lines[lines.length - 1] = joined
+			continue
+		}
+		if (lines.at(-1)) lines.push('')
+		// A word too long for a line runs on to the next.
+		for (const c of word) {
+			if (textWidth(lines.at(-1) + c) > LINE_WIDTH) lines.push('')
+			lines[lines.length - 1] += c
+		}
+	}
+	if (lines.length <= 2) return String(name)
+	let second = lines.slice(1).join(' ')
+	while (textWidth(second) + 1 > LINE_WIDTH) second = Array.from(second).slice(0, -1).join('')
+	return `${lines[0]}\n${second.trimEnd()}…`
+}
+
+module.exports = { hhmmss, resolution, labelFor, netProtocol, splitLogin, splitAddress, joinAddress, redact, twoLines }

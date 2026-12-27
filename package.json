@@ -1,6 +1,6 @@
 {
   "name": "castika-linkpiconnect",
-  "version": "0.1.95",
+  "version": "0.1.106",
   "description": "Bitfocus Companion module for LinkPi ENC encoders (LinkPi Connect): push targets, mix, layouts, HDMI output and audio from a Stream Deck",
   "keywords": [
     "companion-module",

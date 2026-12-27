@@ -69,7 +69,12 @@ class LinkpiConnectInstance extends InstanceBase {
 		this.config = { ...config }
 		// Kept by the module itself (audio modes, prepared layout, whose they are). A form that was
 		// open while they changed would send its old copy back on Save.
-		for (const k of ['audio_modes', 'prepared_layout', 'encoder_id']) if (prev[k] !== undefined) this.config[k] = prev[k]
+		this.staleForm = false
+		for (const k of ['audio_modes', 'prepared_layout', 'encoder_id']) {
+			if (prev[k] === undefined) continue
+			if (JSON.stringify(prev[k]) !== JSON.stringify(this.config[k])) this.staleForm = true
+			this.config[k] = prev[k]
+		}
 		this.config.password = secrets?.password ?? prev.password ?? ''
 		for (let i = 1; i <= TARGET_SLOTS; i++) {
 			for (const k of [`target_${i}_key`, `target_${i}_login`]) this.config[k] = secrets?.[k] ?? prev[k] ?? ''
@@ -103,12 +108,13 @@ class LinkpiConnectInstance extends InstanceBase {
 		if (dir !== 'to_linkpi' && dir !== 'to_companion') return
 		this.config.sync = 'none'
 		const what = dir === 'to_linkpi' ? 'SYNC TO LINKPI' : 'SYNC TO COMPANION'
+		const asked = this.connectId // before it waits its turn: a Save meanwhile wins
 		let withSecrets = false
 		try {
 			if (!this.state.reachable) throw new Error('the LinkPi is not connected')
-			if (dir === 'to_linkpi') await this.serial(() => this.exportToBox())
+			if (dir === 'to_linkpi') await this.serial(() => this.exportToBox(), { queue: 'all' })
 			else {
-				await this.serial(() => this.importFromBox())
+				await this.serial(() => this.importFromBox(asked), { queue: 'all' })
 				withSecrets = true
 			}
 			this.log('info', `${what} done`)
@@ -139,7 +145,8 @@ class LinkpiConnectInstance extends InstanceBase {
 			.get(P.pushState)
 			.then((s) => !!s?.pushing)
 			.catch(() => true)
-		if (live) throw new Error('the LinkPi is pushing; stop the broadcast first')
+		// Also when it was started a moment ago and the LinkPi has not said so yet.
+		if (live || this.state.startSettling()) throw new Error('the LinkPi is pushing; stop the broadcast first')
 		// An empty form would blank every address and key on the LinkPi.
 		let filled = 0
 		for (let i = 0; i < TARGET_SLOTS; i++) if (String(this.config[`target_${i + 1}_url`] || '').trim()) filled++
@@ -220,8 +227,7 @@ class LinkpiConnectInstance extends InstanceBase {
 	 * its last path part, so the key goes to the secret field; a target with an
 	 * address is marked in use (on air is still the buttons' business).
 	 */
-	async importFromBox() {
-		const asked = this.connectId
+	async importFromBox(asked = this.connectId) {
 		const conf = await this.lph.get(P.pushConf)
 		if (!conf || !Array.isArray(conf.url)) throw new Error('the LinkPi gave no Push list')
 		const filled = conf.url.slice(0, TARGET_SLOTS).some((t) => String(t?.path || '').trim())
@@ -304,13 +310,17 @@ class LinkpiConnectInstance extends InstanceBase {
 		this.saveConfig(plain, secrets)
 	}
 
-	/** Connect, run a Settings sync if one was picked, then start reading. */
+	/** Connect, start reading, then run a Settings sync if one was picked. */
 	async connect({ login = true, sync = false } = {}) {
 		try {
-			if (!(await this.firstConnect({ login }))) return
-			const id = this.connectId
+			// A Save that changes neither address nor login, with the LinkPi there: the reading
+			// just goes on, so a slow answer to one of the first reads cannot freeze the buttons.
+			const goesOn = !login && this.state.reachable
+			if (!goesOn && !(await this.firstConnect({ login }))) return
+			if (this.destroyed) return
+			// Before the sync, which may wait for a write: the buttons must not stand still.
+			this.poll.start()
 			if (sync) await this.runSync()
-			if (!this.destroyed && id === this.connectId) this.poll.start()
 		} catch (e) {
 			this.log('error', redact('Connecting failed: ' + (e?.stack || e)))
 			if (!this.destroyed) this.poll.start()
@@ -390,18 +400,24 @@ class LinkpiConnectInstance extends InstanceBase {
 		}
 		try {
 			if (login) await this.lph.login()
-			// One real read before saying the LinkPi is there, also after a Save that kept
-			// the session (an encoder gone meanwhile must not show as connected). The
-			// input list comes first, so input names and slot values are right from the
-			// first poll; the interfaces (HDMI/SDI) before it, so the input ids are too.
-			const vi = await this.lph.get(P.vi).catch(() => null)
-			const enc = await this.lph.get(P.enc)
+			// One real read before saying the LinkPi is there. The input list and the
+			// interfaces (HDMI/SDI) are among it, so input names, ids and slot values are right
+			// from the first poll. Read together: one that hangs costs its 6 s only once.
 			const writes = this.writes
-			let layout = this.enableMix ? await this.lph.get(P.layout).catch(() => null) : null
-			const deflay = this.enableMix ? await this.lph.get(P.deflay).catch(() => null) : null
-			// The slot geometry the encoder's web page draws its layouts from, for the
-			// layout buttons' pictures. Without it they are plain text buttons.
-			const shapes = this.enableMix ? await this.lph.file('/config/defLays.json').catch(() => null) : null
+			const optional = (p) => (this.enableMix ? p().catch(() => null) : null)
+			// The slot geometry the encoder's web page draws its layouts from, for the layout
+			// buttons' pictures. Not waited for long: without it they are plain text buttons,
+			// and the poll asks again.
+			let timer
+			const shapesSoon = Promise.race([optional(() => this.lph.shapes()), new Promise((r) => (timer = setTimeout(() => r(null), 1500)))])
+			const [vi, enc, first, deflay, shapes] = await Promise.all([
+				this.lph.get(P.vi).catch(() => null),
+				this.lph.get(P.enc),
+				optional(() => this.lph.get(P.layout)),
+				optional(() => this.lph.get(P.deflay)),
+				shapesSoon,
+			]).finally(() => clearTimeout(timer))
+			let layout = first
 			// A Cut pressed meanwhile: what was read before it is out of date.
 			if (layout && this.writes !== writes) layout = await this.lph.get(P.layout).catch(() => null)
 			if (over()) return false
@@ -433,6 +449,8 @@ class LinkpiConnectInstance extends InstanceBase {
 		const id = (this.connectId = (this.connectId || 0) + 1)
 		this.applyConfig(config, secrets)
 		this.hideLogins()
+		// Companion has just stored the form's old copy of them. (A Settings sync saves after it ran.)
+		if (this.staleForm && (this.config.sync || 'none') === 'none') this.persistConfig()
 		const was = Lph.identity({ host: this.lph.host, username: this.lph.user, password: this.lph.pass })
 		const changed = was !== Lph.identity(this.config)
 		const newHost = this.lph.host !== String(this.config.host || '').trim()
@@ -447,10 +465,11 @@ class LinkpiConnectInstance extends InstanceBase {
 			// A write under way has read its settings from the old encoder. End it before
 			// the address changes, or it would save them, stream keys included, to the new.
 			this.lph.block()
-			await this.writeChain
+			await Promise.all(Object.values(this.chains || {}))
 			if (this.destroyed || id !== this.connectId) return
 		}
 		this.lph.setConfig(this.config)
+		if (newHost) this.addressId = (this.addressId || 0) + 1 // a PUSH still waiting gives up
 		// An encoder short of memory refuses new logins while the session it already
 		// holds keeps working, so saving the form must not throw that session away.
 		// Log in again only when the address or the login itself changed.
@@ -529,10 +548,19 @@ class LinkpiConnectInstance extends InstanceBase {
 	 * settings file, change a part and write it back; two at once would each put
 	 * back the other's old values. Buttons, the audio modes and SYNC all go through here.
 	 */
-	serial(fn, { maxWaitMs } = {}) {
+	serial(fn, { maxWaitMs, queue = 'mix' } = {}) {
+		// Two queues, as the Push list and the mix are saved apart: a STOP must not wait for a
+		// Cut that hangs. A mix write still waits for the push writes before it (STOP ALL and
+		// a Cut on one button: the Cut must not be seen on air); a start waits for the mix
+		// writes before it, see starting(). A Settings sync ('all') runs alone.
+		const chains = (this.chains = this.chains || {})
+		// Recording has a queue of its own: it touches neither.
+		const before = queue === 'push' || queue === 'rec' ? [chains[queue]] : [chains.push, chains.mix]
+		const isPush = queue === 'push' || queue === 'all'
+		if (isPush) this.pendingPush = (this.pendingPush || 0) + 1
 		const queued = Date.now()
 		this.pendingWrites = (this.pendingWrites || 0) + 1
-		const run = (this.writeChain || Promise.resolve()).then(async () => {
+		const run = Promise.all(before).then(async () => {
 			if (this.destroyed) throw new Error('module stopped')
 			// A button press that waited this long (the encoder was not answering) is
 			// dropped: run late, a row of toggles would flip things long after the fact.
@@ -545,9 +573,11 @@ class LinkpiConnectInstance extends InstanceBase {
 				this.writes = (this.writes || 0) + 1
 			}
 		})
-		this.writeChain = run.catch(() => {}).then(() => {
+		const end = run.catch(() => {}).then(() => {
 			this.pendingWrites -= 1
+			if (isPush) this.pendingPush -= 1
 		})
+		for (const q of queue === 'all' ? ['push', 'mix'] : [queue]) chains[q] = end
 		return run
 	}
 

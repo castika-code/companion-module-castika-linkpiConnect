@@ -51,12 +51,11 @@ const AUDIO_MODE_CHOICES = [
 // then the auto-push write put it back on.
 const MAX_WAIT_MS = 10000
 
-async function write(self, fn, { stop = false } = {}) {
+async function write(self, fn, { stop = false, queue = 'mix', asked = Date.now() } = {}) {
 	// A press that had to wait too long is dropped, but never one that stops a push, or
 	// may turn out to (a toggle): that one can ask whether it is late, and then only stops.
-	const asked = Date.now()
 	try {
-		await self.serial(() => fn(() => Date.now() - asked > MAX_WAIT_MS), stop ? {} : { maxWaitMs: MAX_WAIT_MS })
+		await self.serial(() => fn(() => Date.now() - asked > MAX_WAIT_MS), stop ? { queue } : { queue, maxWaitMs: MAX_WAIT_MS })
 	} finally {
 		// Also after a failure: the LinkPi may have done it and only its answer was lost.
 		self.pokePoll()
@@ -75,7 +74,6 @@ const ALL = 'all'
 // How long after a stop a second tap on the same button still means stop. People tap
 // STOP twice; the second one must not put the push back on air.
 const STOP_AGAIN_MS = 1500
-
 /** Run a stop of target `i` (or ALL), remembering it for the taps that follow. */
 async function stopping(self, i, run) {
 	const recent = (self.recentStops = self.recentStops || {})
@@ -88,16 +86,54 @@ async function stopping(self, i, run) {
 }
 
 const justStopped = (self, i) => (self.recentStops?.[i] || 0) > Date.now()
+// Its broadcast just ended by itself or from the web page: a press now was aimed at STOP.
+const justEnded = (self, i) => Date.now() - (self.state.endedAt?.[i] || 0) < STOP_AGAIN_MS
 
 /** Run a start of target `i` (or ALL), remembering that it is under way. */
 async function starting(self, i) {
 	const now = (self.startsUnderWay = self.startsUnderWay || {})
 	now[i] = (now[i] || 0) + 1
+	const stopped = stopWatch(self)
+	const asked = Date.now()
+	// Pressed for the LinkPi at this address: never carried over to another one.
+	const address = self.addressId
+	const moved = () => self.addressId !== address
 	try {
-		return await write(self, (late) => setOnAir(self, i === ALL ? ALL : [i], true, late))
+		// A Cut pressed before it (on the same button, say) comes first, so the broadcast
+		// opens on that picture. Waited for out here: a STOP meanwhile is not held up.
+		await self.chains?.mix
+		// A stop just now left targets switched on in the list, and the LinkPi still says that
+		// it is pushing: from before the stop, or started again elsewhere? Its next answers
+		// tell, so this start waits for them (5 s at most) rather than guess who is on air.
+		let waited = false
+		while (self.state.leftBehind() && !moved() && !stopped(i) && !self.destroyed) {
+			waited = true
+			await new Promise((r) => setTimeout(r, 50))
+		}
+		return await write(
+			self,
+			(late) => {
+				if (moved()) throw new Error('not started: the LinkPi address was changed meanwhile')
+				return setOnAir(self, i === ALL ? ALL : [i], true, late, (j) => moved() || stopped(j), waited)
+			},
+			{ queue: 'push', asked },
+		)
 	} finally {
 		now[i] -= 1
 	}
+}
+
+/** A stop was asked for: a start still waiting or under way for the same target gives up. */
+function markStop(self, i) {
+	const marks = (self.stopMarks = self.stopMarks || {})
+	marks[i] = (marks[i] || 0) + 1
+}
+
+/** For a start asked for now: has target `j` been stopped since, by itself or by STOP ALL? */
+function stopWatch(self) {
+	const then = { ...self.stopMarks }
+	const moved = (k) => (self.stopMarks?.[k] || 0) !== (then[k] || 0)
+	return (j) => moved(ALL) || moved(j)
 }
 
 const underWay = (self, i) => (self.startsUnderWay?.[i] || 0) > 0
@@ -108,8 +144,29 @@ const underWay = (self, i) => (self.startsUnderWay?.[i] || 0) > 0
  * someone tapping PUSH to go back on air would never get there.
  */
 function stopTarget(self, i, again = false) {
-	const run = () => write(self, () => setOnAir(self, [i], false), { stop: true })
+	markStop(self, i)
+	const othersStart = Object.keys(self.startsUnderWay || {}).some((k) => k !== String(i) && underWay(self, k))
+	if (self.pendingPush > 0 && !othersStart) self.stopOut = Promise.all([self.stopOut, endIfAlone(self, i)])
+	const run = () => write(self, () => setOnAir(self, [i], false), { stop: true, queue: 'push' })
 	return again ? run() : stopping(self, i, run)
+}
+
+/**
+ * A STOP behind another push write that hangs: when the LinkPi's own list, read now, has
+ * no other target on, end the push at once. The STOP in its turn does the rest. A start
+ * asked for later waits for this (stopOut).
+ */
+async function endIfAlone(self, i) {
+	self.lph.urgent?.()
+	try {
+		const conf = await self.lph.get(P.pushConf)
+		if (!Array.isArray(conf?.url) || !conf.url[i]?.enable || conf.url.some((t, j) => t && t.enable && j !== i)) return
+		await self.lph.get(P.stop)
+		self.state.stopTaken()
+		self.showPush?.()
+	} catch {
+		// The STOP in its turn asks again.
+	}
 }
 
 /** A toggle that would start, while it is not known what is on air: its button is grey. */
@@ -129,7 +186,7 @@ function pushKnown(self) {
 function toggleTarget(self, i) {
 	const { pushing, platforms } = self.state
 	if ((pushing && platforms[i]?.enable) || underWay(self, i)) return stopTarget(self, i)
-	if (justStopped(self, i) || justStopped(self, ALL)) return stopTarget(self, i, true)
+	if (justStopped(self, i) || justStopped(self, ALL) || justEnded(self, i)) return stopTarget(self, i, true)
 	return pushKnown(self) ? starting(self, i) : undefined
 }
 
@@ -137,22 +194,26 @@ function toggleTarget(self, i) {
 function toggleAll(self) {
 	if (self.state.pushing || underWay(self, ALL)) return stopAll(self)
 	// The last target just taken off showed STOP ALL here as well.
-	if (Object.keys(self.recentStops || {}).some((k) => justStopped(self, k))) return stopAll(self, true)
+	if (Object.keys(self.recentStops || {}).some((k) => justStopped(self, k)) || justEnded(self, ALL)) return stopAll(self, true)
 	return pushKnown(self) ? starting(self, ALL) : undefined
 }
 
-/** STOP ALL with other writes still queued: stop at once, then again in turn. */
+/** STOP ALL with other push writes still queued: stop at once, then again in turn. */
 function stopAll(self, again = false) {
-	if (self.pendingWrites > 0) {
+	markStop(self, ALL)
+	if (self.pendingPush > 0) {
 		self.lph.urgent?.()
-		self.lph.get(P.stop).catch(() => {})
+		self.state.startedAt = 0
+		// A later start waits for it, or it could end that push if the LinkPi is slow.
+		self.stopOut = Promise.all([self.stopOut, self.lph.get(P.stop).catch(() => {})])
 	}
-	const run = () => write(self, () => setOnAir(self, ALL, false), { stop: true })
+	const run = () => write(self, () => setOnAir(self, ALL, false), { stop: true, queue: 'push' })
 	return again ? run() : stopping(self, ALL, run)
 }
 
-async function setOnAir(self, list, on, late = () => false) {
+async function setOnAir(self, list, on, late = () => false, cancelled = () => false, waited = false) {
 	if (!on) self.lph.urgent?.()
+	else await self.stopOut
 	const isAll = list === ALL
 	// One bad answer must not lose a stop: each of its steps is asked for twice, the
 	// second time past a login hold the first one may have started.
@@ -169,7 +230,7 @@ async function setOnAir(self, list, on, late = () => false) {
 	const stopNow = async () => {
 		await insist(() => self.lph.get(P.stop))
 		stopped = true
-		self.state.pushing = false
+		self.state.stopTaken()
 		self.showPush?.()
 	}
 	// Refused twice, the targets are still switched off below, and the stop sent again.
@@ -187,9 +248,17 @@ async function setOnAir(self, list, on, late = () => false) {
 	const ps = on ? (await readPush()) || (await readPush()) : null
 	if (!conf || !Array.isArray(conf.url)) {
 		// One target to take off, and as last read no other one is on: end the push.
-		const others = self.state.platforms.some((t, i) => t && t.enable && !list.includes(i))
-		if (!isAll && !stopped && on === false && self.state.platforms.length && !others && list.some((i) => self.targetInUse(i))) await stopNow()
-		if (!stopped) throw stopError || confError
+		// When the list has not been readable for a while, any target in use may be on too.
+		// So is one that sends data now, switched on on the LinkPi since that list was read.
+		const speed = !isAll && !on ? (await readPush())?.speed : null
+		const sends = (i) => Array.isArray(speed) && Number(speed[i]) > 0
+		const others = self.state.platforms.some((t, i) => t && !list.includes(i) && (t.enable || sends(i) || (self.state.confLost && self.targetInUse(i))))
+		if (!isAll && !stopped && on === false && self.state.platforms.length && !others && list.some((i) => self.targetInUse(i) || self.state.platforms[i]?.enable)) await stopNow()
+		if (!stopped) {
+			if (!isAll && !on && self.state.pushing) self.log('warn', 'This target alone could not be switched off: the LinkPi does not give its Push list. STOP ALL ends the whole push')
+			throw stopError || confError
+		}
+		self.state.leaveOn(isAll ? ALL : list)
 		self.log('warn', `Push stopped, but the targets could not be switched off: ${confError.message}`)
 		return
 	}
@@ -208,14 +277,25 @@ async function setOnAir(self, list, on, late = () => false) {
 		self.log('warn', 'No target is in use in the connection settings: set them up, or use SYNC TO COMPANION first')
 		return
 	}
-	// A greyed-out button (its target not in use) is never sent and changes nothing.
-	if (!isAll && !list.some((i) => self.targetInUse(i))) return
+	// A greyed-out button (its target not in use) is never sent and changes nothing. One
+	// that is on air all the same (taken out of use since) shows STOP, and does stop.
+	if (!isAll && !list.some((i) => self.targetInUse(i) || (!on && conf.url[i]?.enable))) return
+	if (on) {
+		// Stopped again while this waited its turn: that stop comes next and does the rest.
+		list = list.filter((i) => !cancelled(i))
+		if (!list.length) return
+		for (const i of list) if (!conf.url[i] && self.targetInUse(i)) self.log('warn', `Target ${i + 1} has no slot on the LinkPi yet: press SYNC TO LINKPI first`)
+		// Nothing to put on air: a PUSH that starts nothing must not end what is running.
+		if (!list.some((i) => conf.url[i] && self.targetInUse(i))) return
+	}
 	let changed = false
 	// Starting from nothing on air: only what was pressed goes. A target left
 	// enabled on the encoder (after a reboot, say) would otherwise ride along with the
 	// encoder's global start.
 	if (on) {
-		if (ps && !ps.pushing) {
+		// Straight after a start of our own the LinkPi may not say yet that it is pushing:
+		// the target put on air a moment ago must stay on.
+		if (!ps.pushing && !self.state.startSettling()) {
 			conf.url.forEach((t, i) => {
 				if (t && t.enable && !list.includes(i)) {
 					t.enable = false
@@ -224,12 +304,24 @@ async function setOnAir(self, list, on, late = () => false) {
 			})
 		}
 	}
+	// Stopped a moment ago with a list that could not be read: still switched on there. The
+	// LinkPi may not have said yet that the push ended, so it must not go along now.
+	const left = on ? self.state.leftBehind() : null
+	// Waited for that in vain: it said "pushing" all along. What sends data was started again
+	// elsewhere and stays; what sends none is still off from that stop.
+	const unsure = on && waited && !left && !!self.state.leftOn && ps.pushing
+	const sending = (i) => Array.isArray(ps?.speed) && Number(ps.speed[i]) > 0
+	if (left || unsure) {
+		conf.url.forEach((t, i) => {
+			if (t && t.enable && !list.includes(i) && self.state.isLeft(i) && !(unsure && sending(i))) {
+				t.enable = false
+				changed = true
+			}
+		})
+	}
 	for (const i of list) {
 		const t = conf.url[i]
-		if (!t) {
-			if (on && self.targetInUse(i)) self.log('warn', `Target ${i + 1} has no slot on the LinkPi yet: press SYNC TO LINKPI first`)
-			continue
-		}
+		if (!t) continue
 		const want = on && self.targetInUse(i)
 		if (!!t.enable !== want) {
 			t.enable = want
@@ -237,27 +329,54 @@ async function setOnAir(self, list, on, late = () => false) {
 		}
 	}
 	// The encoder's start is global, so before any push make sure nothing out of use
-	// is enabled — even one turned on from the encoder's own page goes off here.
-	conf.url.forEach((t, i) => {
-		if (t && t.enable && !self.targetInUse(i)) {
-			t.enable = false
-			changed = true
-		}
-	})
-	const anyOn = conf.url.some((u) => u && u.enable)
+	// is enabled — even one turned on from the encoder's own page goes off here. A STOP
+	// takes off only what was pressed.
+	if (on) {
+		conf.url.forEach((t, i) => {
+			if (t && t.enable && !self.targetInUse(i)) {
+				t.enable = false
+				changed = true
+			}
+		})
+	}
+	let anyOn = conf.url.some((u) => u && u.enable)
 	// Nothing left on: end the push first, so a list that fails to save cannot keep it
 	// running.
 	if (!anyOn && !stopped && !stopError) await tryStop()
-	if (changed) await insist(() => self.lph.post(P.setPush, conf))
+	if (changed) {
+		if (stopped) self.state.leaveOn(isAll ? ALL : list) // in case the list cannot be saved
+		await insist(() => self.lph.post(P.setPush, conf))
+		self.state.leftSaved(conf.url)
+	}
 	if (!anyOn && !stopped) await stopNow()
+	// Stopped while the list was being saved: that target comes off it again, so the start
+	// below (for the others, if any) does not take it along.
+	for (;;) {
+		const off = on ? list.filter((i) => conf.url[i]?.enable && cancelled(i)) : []
+		if (!off.length) break
+		for (const i of off) conf.url[i].enable = false
+		await self.lph.post(P.setPush, conf)
+		anyOn = conf.url.some((u) => u && u.enable)
+	}
 	// Already on air and nothing added: a second start would only disturb the push.
-	if (anyOn && on && (changed || !ps.pushing)) await self.lph.get(P.start)
+	let lost = null
+	if (anyOn && on && (changed || left || !ps.pushing || (unsure && list.some((i) => conf.url[i]?.enable && !sending(i))))) {
+		// No answer: it may have started all the same, so that is what is shown and gone by
+		// until the LinkPi's next answers tell. A refusal is a refusal.
+		await self.lph.get(P.start).catch((e) => {
+			if (e?.answered) throw e
+			lost = e
+		})
+		self.state.startedAt = self.state.sentAt = Date.now()
+		self.state.leftOn = null
+	}
 	// Until the next read confirms it, what was just written is the state: a second
 	// press straight after (to cancel, say) must see the first one.
 	self.state.applyPushConf(conf)
 	self.state.pushing = anyOn && (on || self.state.pushing)
 	// And the buttons show it now, not at the next read.
 	self.showPush?.()
+	if (lost) throw lost
 }
 
 /** Read the mix fresh and write the audio list the per-source modes call for. */
@@ -317,7 +436,7 @@ function getActions(self) {
 				if (!conf || !Array.isArray(conf.url)) throw new Error('the LinkPi gave no Push list')
 				conf.autorun = applyMode(!!conf.autorun, e.options.mode)
 				await self.lph.post(P.setPush, conf)
-			}),
+			}, { queue: 'push' }),
 	}
 	actions.push_target = {
 		name: 'Push: PUSH / STOP this target',
@@ -365,10 +484,11 @@ function getActions(self) {
 			callback: (e) =>
 				write(self, async () => {
 					const body = { layId: Number(e.options.layout) }
-					// A Cut put its source in slot 1. Back to the prepared layout, that slot gets
-					// its own source again; the others are as they were left.
+					// A Cut put its source in slot 1. Back to a multi-picture layout, that slot gets
+					// the source it had before; the others are as they were left. The slots are
+					// shared by all layouts, so this goes for any of them.
 					const p = self.prepared.get()
-					if (p && p.layId === body.layId) {
+					if (p && state.isSingleLayout(body.layId) !== true) {
 						const cur = await self.lph.get(P.layout)
 						if (Array.isArray(cur?.srcV) && state.isSingleLayout(cur.curLayId) === true) {
 							body.srcV = cur.srcV.map(String)
@@ -421,6 +541,8 @@ function getActions(self) {
 						body.srcA = self.audio.desired(srcA, srcV[0])
 					}
 					await self.lph.post(P.setLayout, body)
+					// Not seen in a single picture (slot 1 there is the Cut): kept for the recall.
+					if (i > 0 && state.isSingleLayout(cur.curLayId) === true) self.prepared.setSlot(i, srcV[i])
 				}),
 		}
 		actions.audio_mode = {
@@ -496,12 +618,12 @@ function getActions(self) {
 	actions.record_start = {
 		name: 'Record: Start',
 		options: [],
-		callback: () => write(self, () => self.lph.get(P.startRec)),
+		callback: () => write(self, () => self.lph.get(P.startRec), { queue: 'rec' }),
 	}
 	actions.record_stop = {
 		name: 'Record: Stop',
 		options: [],
-		callback: () => write(self, () => self.lph.get(P.stopRec)),
+		callback: () => write(self, () => self.lph.get(P.stopRec), { stop: true, queue: 'rec' }), // never dropped for being late
 	}
 
 	return actions
